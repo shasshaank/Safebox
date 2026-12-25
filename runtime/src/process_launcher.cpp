@@ -7,6 +7,8 @@
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
+#include <sys/mman.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -18,6 +20,13 @@
 
 namespace safebox {
 namespace {
+
+constexpr std::size_t kChildStackSize = 1024 * 1024;
+constexpr std::size_t kGuardPageSize = 4096;
+
+constexpr char kByteReady = 'R';
+constexpr char kByteGo = 'G';
+constexpr char kByteConfirmed = 'C';
 
 std::string format_errno(const std::string& context, int err) {
     return context + ": " + std::strerror(err) + " (errno=" + std::to_string(err) + ")";
@@ -47,6 +56,54 @@ bool set_nonblocking(int fd, std::string& error) {
     return true;
 }
 
+bool write_all_exact(int fd, const char* data, std::size_t len, int& err_out) noexcept {
+    std::size_t offset = 0;
+    while (offset < len) {
+        ssize_t n = ::write(fd, data + offset, len - offset);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            err_out = errno;
+            return false;
+        }
+        offset += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+bool read_all_exact_no_timeout(int fd, char* data, std::size_t len) noexcept {
+    std::size_t offset = 0;
+    while (offset < len) {
+        ssize_t n = ::read(fd, data + offset, len - offset);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        offset += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+bool write_proc_file(const std::string& path, const std::string& content, std::string& error) {
+    UniqueFd fd(::open(path.c_str(), O_WRONLY | O_CLOEXEC));
+    if (!fd) {
+        error = format_errno("open(" + path + ")", errno);
+        return false;
+    }
+    int write_err = 0;
+    if (!write_all_exact(fd.get(), content.data(), content.size(), write_err)) {
+        error = format_errno("write(" + path + ")", write_err);
+        return false;
+    }
+    return true;
+}
+
 void write_child_error_and_exit(int err_fd, int err_code) noexcept {
     // Best-effort single write of errno before _exit(127).
     // Uses _exit(2) (not exit(3)) so parent stdio buffers and atexit handlers
@@ -55,6 +112,46 @@ void write_child_error_and_exit(int err_fd, int err_code) noexcept {
     (void)ignored;
     ::_exit(127);
 }
+
+// Move-only RAII wrapper for an mmap(2) allocation used as a clone(2) stack.
+class UniqueMmap {
+public:
+    UniqueMmap() noexcept = default;
+    UniqueMmap(void* ptr, std::size_t size) noexcept : ptr_(ptr), size_(size) {}
+
+    ~UniqueMmap() noexcept { reset(); }
+
+    UniqueMmap(const UniqueMmap&) = delete;
+    UniqueMmap& operator=(const UniqueMmap&) = delete;
+
+    UniqueMmap(UniqueMmap&& other) noexcept
+        : ptr_(std::exchange(other.ptr_, nullptr)),
+          size_(std::exchange(other.size_, 0)) {}
+
+    UniqueMmap& operator=(UniqueMmap&& other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+            size_ = std::exchange(other.size_, 0);
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        if (ptr_ != nullptr && ptr_ != MAP_FAILED) {
+            ::munmap(ptr_, size_);
+        }
+        ptr_ = nullptr;
+        size_ = 0;
+    }
+
+    [[nodiscard]] void* get() const noexcept { return ptr_; }
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+
+private:
+    void* ptr_{nullptr};
+    std::size_t size_{0};
+};
 
 // Ensures the child process group is killed and reaped on any exit path.
 class ChildProcessGuard {
@@ -80,6 +177,161 @@ private:
     pid_t pid_{-1};
     bool reaped_{false};
 };
+
+// Plain-data context shared across fork(2)/clone(2). No heap allocations occur
+// inside child_entry().
+struct ChildContext {
+    const char* executable{nullptr};
+    char* const* argv{nullptr};
+    char* const* envp{nullptr};
+    const char* working_directory{nullptr};
+
+    int stdout_read{-1};
+    int stdout_write{-1};
+    int stderr_read{-1};
+    int stderr_write{-1};
+    int err_read{-1};
+    int err_write{-1};
+
+    bool use_user_ns{false};
+    int ready_read{-1};
+    int ready_write{-1};
+    int go_read{-1};
+    int go_write{-1};
+    uid_t expected_uid{0};
+    gid_t expected_gid{0};
+};
+
+int child_entry(void* raw_ctx) noexcept {
+    const auto* ctx = static_cast<const ChildContext*>(raw_ctx);
+
+    // Place child in its own process group so timeouts/cleanup can signal
+    // the entire process tree (child + any descendants).
+    ::setpgid(0, 0);
+
+    // Close unused pipe ends (O_CLOEXEC also closes them on execve).
+    if (ctx->stdout_read >= 0) ::close(ctx->stdout_read);
+    if (ctx->stderr_read >= 0) ::close(ctx->stderr_read);
+    if (ctx->err_read >= 0) ::close(ctx->err_read);
+
+    if (ctx->use_user_ns) {
+        if (ctx->ready_read >= 0) ::close(ctx->ready_read);
+        if (ctx->go_write >= 0) ::close(ctx->go_write);
+
+        // Phase 1: signal parent that the child is alive inside CLONE_NEWUSER
+        // and paused before any candidate execution.
+        int write_err = 0;
+        if (!write_all_exact(ctx->ready_write, &kByteReady, 1, write_err)) {
+            write_child_error_and_exit(ctx->err_write, write_err);
+        }
+
+        // Phase 2: wait for parent to finish writing uid_map, setgroups="deny",
+        // and gid_map. EOF or any byte other than 'G' aborts immediately.
+        char go_byte = '\0';
+        if (!read_all_exact_no_timeout(ctx->go_read, &go_byte, 1) || go_byte != kByteGo) {
+            ::close(ctx->go_read);
+            ::close(ctx->ready_write);
+            ::_exit(126);
+        }
+        ::close(ctx->go_read);
+
+        // Confirm the kernel applied the expected UID/GID mapping inside this
+        // user namespace before proceeding.
+        if (::getuid() != ctx->expected_uid || ::geteuid() != ctx->expected_uid ||
+            ::getgid() != ctx->expected_gid || ::getegid() != ctx->expected_gid) {
+            ::close(ctx->ready_write);
+            write_child_error_and_exit(ctx->err_write, EPERM);
+        }
+    }
+
+    // Redirect stdin to /dev/null so the child cannot read controller input.
+    int devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (devnull < 0) {
+        write_child_error_and_exit(ctx->err_write, errno);
+    }
+    if (::dup2(devnull, STDIN_FILENO) < 0) {
+        int err = errno;
+        ::close(devnull);
+        write_child_error_and_exit(ctx->err_write, err);
+    }
+    ::close(devnull);
+
+    if (::dup2(ctx->stdout_write, STDOUT_FILENO) < 0 ||
+        ::dup2(ctx->stderr_write, STDERR_FILENO) < 0) {
+        write_child_error_and_exit(ctx->err_write, errno);
+    }
+    ::close(ctx->stdout_write);
+    ::close(ctx->stderr_write);
+
+    if (ctx->working_directory != nullptr && ctx->working_directory[0] != '\0') {
+        if (::chdir(ctx->working_directory) != 0) {
+            write_child_error_and_exit(ctx->err_write, errno);
+        }
+    }
+
+    if (ctx->use_user_ns) {
+        // Phase 3: confirm mapping verification and all child setup completed
+        // before calling execve(2).
+        int write_err = 0;
+        if (!write_all_exact(ctx->ready_write, &kByteConfirmed, 1, write_err)) {
+            write_child_error_and_exit(ctx->err_write, write_err);
+        }
+        ::close(ctx->ready_write);
+    }
+
+    // execve(2) replaces the process image directly with the explicit
+    // environment. On success, err_write is automatically closed because
+    // it carries O_CLOEXEC.
+    ::execve(ctx->executable, ctx->argv, ctx->envp);
+    write_child_error_and_exit(ctx->err_write, errno);
+    return 127;
+}
+
+bool read_byte_with_deadline(int fd,
+                             std::chrono::steady_clock::time_point deadline,
+                             char& out,
+                             bool& eof,
+                             bool& timed_out,
+                             std::string& error) {
+    eof = false;
+    timed_out = false;
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            timed_out = true;
+            return false;
+        }
+        const auto remaining_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        int poll_ms = static_cast<int>(std::clamp<std::int64_t>(remaining_ms.count(), 1, 50));
+
+        pollfd pfd{fd, POLLIN, 0};
+        int ready = ::poll(&pfd, 1, poll_ms);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            error = format_errno("poll(sync)", errno);
+            return false;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        ssize_t n = ::read(fd, &out, 1);
+        if (n == 1) {
+            return true;
+        }
+        if (n == 0) {
+            eof = true;
+            return false;
+        }
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            continue;
+        }
+        error = format_errno("read(sync)", errno);
+        return false;
+    }
+}
 
 void drain_stream(int fd, std::string& out, bool& truncated, std::size_t limit, bool& closed) {
     std::array<char, 4096> buf{};
@@ -174,13 +426,39 @@ LaunchResult run_process(const LaunchConfig& config) {
     }
     envp.push_back(nullptr);
 
+    // Capture invoking UID/GID for rootless user namespace mapping.
+    const uid_t host_euid = ::geteuid();
+    const gid_t host_egid = ::getegid();
+    const uid_t map_host_uid = config.user_ns_host_uid.value_or(host_euid);
+    const gid_t map_host_gid = config.user_ns_host_gid.value_or(host_egid);
+    const uid_t inside_uid = config.user_ns_uid.value_or(host_euid);
+    const gid_t inside_gid = config.user_ns_gid.value_or(host_egid);
+
+    if (config.enable_user_ns && host_euid == 0) {
+        result.error_message =
+            "refusing to enable rootless user namespace while running as root (euid=0)";
+        return result;
+    }
+
     UniqueFd stdout_read, stdout_write;
     UniqueFd stderr_read, stderr_write;
     UniqueFd err_read, err_write;
+    UniqueFd ready_read, ready_write;
+    UniqueFd go_read, go_write;
     if (!create_cloexec_pipe(stdout_read, stdout_write, result.error_message) ||
         !create_cloexec_pipe(stderr_read, stderr_write, result.error_message) ||
         !create_cloexec_pipe(err_read, err_write, result.error_message)) {
         return result;
+    }
+
+    if (config.enable_user_ns) {
+        if (!create_cloexec_pipe(ready_read, ready_write, result.error_message) ||
+            !create_cloexec_pipe(go_read, go_write, result.error_message)) {
+            return result;
+        }
+        if (!set_nonblocking(ready_read.get(), result.error_message)) {
+            return result;
+        }
     }
 
     if (!set_nonblocking(stdout_read.get(), result.error_message) ||
@@ -189,61 +467,66 @@ LaunchResult run_process(const LaunchConfig& config) {
         return result;
     }
 
+    ChildContext ctx;
+    ctx.executable = config.executable.c_str();
+    ctx.argv = argv.data();
+    ctx.envp = envp.data();
+    ctx.working_directory =
+        config.working_directory.empty() ? nullptr : config.working_directory.c_str();
+    ctx.stdout_read = stdout_read.get();
+    ctx.stdout_write = stdout_write.get();
+    ctx.stderr_read = stderr_read.get();
+    ctx.stderr_write = stderr_write.get();
+    ctx.err_read = err_read.get();
+    ctx.err_write = err_write.get();
+    ctx.use_user_ns = config.enable_user_ns;
+    ctx.ready_read = ready_read.get();
+    ctx.ready_write = ready_write.get();
+    ctx.go_read = go_read.get();
+    ctx.go_write = go_write.get();
+    ctx.expected_uid = inside_uid;
+    ctx.expected_gid = inside_gid;
+
     const auto start = std::chrono::steady_clock::now();
     const auto deadline = start + config.timeout;
 
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        result.error_message = format_errno("fork", errno);
-        return result;
-    }
-
-    if (pid == 0) {
-        // --- Child process ---
-        // Place child in its own process group so timeouts/cleanup can signal
-        // the entire process tree (child + any descendants).
-        ::setpgid(0, 0);
-
-        // Close unused pipe ends (O_CLOEXEC also closes them on execve).
-        stdout_read.reset();
-        stderr_read.reset();
-        err_read.reset();
-
-        // Redirect stdin to /dev/null so the child cannot read controller input.
-        int devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-        if (devnull < 0) {
-            write_child_error_and_exit(err_write.get(), errno);
+    UniqueMmap child_stack;
+    pid_t pid = -1;
+    if (config.enable_user_ns) {
+        void* mem = ::mmap(nullptr, kChildStackSize, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+        if (mem == MAP_FAILED) {
+            result.error_message = format_errno("mmap(child stack)", errno);
+            return result;
         }
-        if (::dup2(devnull, STDIN_FILENO) < 0) {
-            int err = errno;
-            ::close(devnull);
-            write_child_error_and_exit(err_write.get(), err);
+        child_stack = UniqueMmap(mem, kChildStackSize);
+        if (::mprotect(child_stack.get(), kGuardPageSize, PROT_NONE) != 0) {
+            result.error_message = format_errno("mprotect(guard page)", errno);
+            return result;
         }
-        ::close(devnull);
+        char* stack_top = static_cast<char*>(child_stack.get()) + child_stack.size();
 
-        if (::dup2(stdout_write.get(), STDOUT_FILENO) < 0 ||
-            ::dup2(stderr_write.get(), STDERR_FILENO) < 0) {
-            write_child_error_and_exit(err_write.get(), errno);
+        // Fail closed: never fall back to fork(2) outside CLONE_NEWUSER.
+        // Without CLONE_VM the child runs in a separate address space.
+        pid = ::clone(&child_entry, stack_top, CLONE_NEWUSER | SIGCHLD, &ctx);
+        if (pid < 0) {
+            result.error_message = format_errno("clone(CLONE_NEWUSER)", errno);
+            return result;
         }
-        stdout_write.reset();
-        stderr_write.reset();
-
-        if (!config.working_directory.empty()) {
-            if (::chdir(config.working_directory.c_str()) != 0) {
-                write_child_error_and_exit(err_write.get(), errno);
-            }
+    } else {
+        pid = ::fork();
+        if (pid < 0) {
+            result.error_message = format_errno("fork", errno);
+            return result;
         }
-
-        // execve(2) replaces the process image directly with the explicit
-        // environment. On success, err_write is automatically closed because
-        // it carries O_CLOEXEC.
-        ::execve(config.executable.c_str(), argv.data(), envp.data());
-        write_child_error_and_exit(err_write.get(), errno);
+        if (pid == 0) {
+            child_entry(&ctx);
+        }
     }
 
     // --- Parent process ---
     ChildProcessGuard guard(pid);
-    // Eliminate the fork/exec race with setpgid(0, 0) in the child.
+    // Eliminate the fork/clone race with setpgid(0, 0) in the child.
     if (::setpgid(pid, pid) != 0 && errno != EACCES && errno != ESRCH) {
         result.error_message = format_errno("setpgid", errno);
         return result;
@@ -252,6 +535,109 @@ LaunchResult run_process(const LaunchConfig& config) {
     stdout_write.reset();
     stderr_write.reset();
     err_write.reset();
+    ready_write.reset();
+    go_read.reset();
+
+    auto read_child_errno_if_any = [&](const std::string& fallback_msg) {
+        std::string err_buf;
+        bool ignored_trunc = false;
+        bool ignored_closed = false;
+        drain_stream(err_read.get(), err_buf, ignored_trunc, 64, ignored_closed);
+        if (err_buf.size() >= sizeof(int)) {
+            int child_err = 0;
+            std::memcpy(&child_err, err_buf.data(), sizeof(child_err));
+            result.error_message = format_errno(fallback_msg, child_err);
+        } else {
+            result.error_message = fallback_msg;
+        }
+    };
+
+    if (config.enable_user_ns) {
+        // Phase 1: wait for child to report it is alive inside CLONE_NEWUSER.
+        char sync_byte = '\0';
+        bool eof = false;
+        bool timed_out = false;
+        std::string sync_err;
+        if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
+                                     sync_err)) {
+            if (timed_out) {
+                result.timed_out = true;
+                result.error_message = "timed out waiting for user namespace child readiness";
+            } else if (eof) {
+                read_child_errno_if_any("child exited before user namespace ready handshake");
+            } else {
+                result.error_message = sync_err;
+            }
+            go_write.reset();
+            result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+            return result;
+        }
+        if (sync_byte != kByteReady) {
+            result.error_message = "unexpected user namespace ready handshake byte";
+            go_write.reset();
+            result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+            return result;
+        }
+
+        // Phase 2: configure UID map, disable setgroups(2), and configure GID map.
+        // Order matters on Linux >= 3.19: unprivileged callers must write "deny"
+        // to /proc/<pid>/setgroups before writing /proc/<pid>/gid_map.
+        const std::string proc_base = "/proc/" + std::to_string(pid);
+        const std::string uid_map =
+            std::to_string(inside_uid) + " " + std::to_string(map_host_uid) + " 1\n";
+        const std::string gid_map =
+            std::to_string(inside_gid) + " " + std::to_string(map_host_gid) + " 1\n";
+
+        if (!write_proc_file(proc_base + "/uid_map", uid_map, result.error_message) ||
+            !write_proc_file(proc_base + "/setgroups", "deny", result.error_message) ||
+            !write_proc_file(proc_base + "/gid_map", gid_map, result.error_message)) {
+            // Closing go_write without sending 'G' ensures the child aborts
+            // immediately if still blocked on read(2); ChildProcessGuard then
+            // kills and reaps it.
+            go_write.reset();
+            result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+            return result;
+        }
+
+        int write_err = 0;
+        if (!write_all_exact(go_write.get(), &kByteGo, 1, write_err)) {
+            result.error_message = format_errno("write(go pipe)", write_err);
+            go_write.reset();
+            result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+            return result;
+        }
+        go_write.reset();
+
+        // Phase 3: do NOT report user_ns = true until the child verifies its
+        // mapped UID/GID inside the namespace and completes all pre-exec setup.
+        if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
+                                     sync_err)) {
+            if (timed_out) {
+                result.timed_out = true;
+                result.error_message = "timed out waiting for user namespace setup confirmation";
+            } else if (eof) {
+                read_child_errno_if_any("child setup failed inside user namespace");
+            } else {
+                result.error_message = sync_err;
+            }
+            result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+            return result;
+        }
+        if (sync_byte != kByteConfirmed) {
+            result.error_message = "unexpected user namespace confirmation byte";
+            result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+            return result;
+        }
+
+        ready_read.reset();
+        result.isolation.user_ns = true;
+    }
 
     bool stdout_closed = false;
     bool stderr_closed = false;

@@ -37,7 +37,10 @@ std::string json_escape(std::string_view input) {
 void print_usage(const char* prog) {
     std::cerr << "Usage: " << prog
               << " [--timeout-ms N] [--max-output-bytes N] [--cwd DIR]"
-              << " [--env KEY=VALUE]... -- <executable> [args...]\n";
+              << " [--env KEY=VALUE]... [--user-ns]"
+              << " [--user-ns-uid N] [--user-ns-gid N]"
+              << " [--user-ns-host-uid N] [--user-ns-host-gid N]"
+              << " -- <executable> [args...]\n";
 }
 
 bool parse_positive_int(const char* s, std::size_t& out) {
@@ -48,6 +51,23 @@ bool parse_positive_int(const char* s, std::size_t& out) {
             return false;
         }
         out = static_cast<std::size_t>(val);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_nonneg_id(const char* s, unsigned int& out) {
+    if (s == nullptr || *s == '\0' || *s == '-' || *s == '+') {
+        return false;
+    }
+    try {
+        std::size_t pos = 0;
+        unsigned long long val = std::stoull(s, &pos);
+        if (pos == 0 || s[pos] != '\0' || val > 0xFFFFFFFFULL) {
+            return false;
+        }
+        out = static_cast<unsigned int>(val);
         return true;
     } catch (...) {
         return false;
@@ -69,12 +89,12 @@ void print_result_json(const safebox::LaunchResult& res) {
               << "  \"stdout\": \"" << json_escape(res.stdout_data) << "\",\n"
               << "  \"stderr\": \"" << json_escape(res.stderr_data) << "\",\n"
               << "  \"isolation\": {\n"
-              << "    \"user_ns\": false,\n"
-              << "    \"mount_ns\": false,\n"
-              << "    \"pid_ns\": false,\n"
-              << "    \"net_ns\": false,\n"
-              << "    \"landlock\": false,\n"
-              << "    \"seccomp\": false\n"
+              << "    \"user_ns\": " << (res.isolation.user_ns ? "true" : "false") << ",\n"
+              << "    \"mount_ns\": " << (res.isolation.mount_ns ? "true" : "false") << ",\n"
+              << "    \"pid_ns\": " << (res.isolation.pid_ns ? "true" : "false") << ",\n"
+              << "    \"net_ns\": " << (res.isolation.net_ns ? "true" : "false") << ",\n"
+              << "    \"landlock\": " << (res.isolation.landlock ? "true" : "false") << ",\n"
+              << "    \"seccomp\": " << (res.isolation.seccomp ? "true" : "false") << "\n"
               << "  }\n"
               << "}\n";
 }
@@ -116,6 +136,36 @@ int main(int argc, char* argv[]) {
             config.working_directory = argv[++i];
         } else if (arg == "--env" && i + 1 < argc) {
             config.env.emplace_back(argv[++i]);
+        } else if (arg == "--user-ns") {
+            config.enable_user_ns = true;
+        } else if (arg == "--user-ns-uid" && i + 1 < argc) {
+            unsigned int id = 0;
+            if (!parse_nonneg_id(argv[++i], id)) {
+                std::cerr << "Invalid --user-ns-uid value\n";
+                return 2;
+            }
+            config.user_ns_uid = static_cast<uid_t>(id);
+        } else if (arg == "--user-ns-gid" && i + 1 < argc) {
+            unsigned int id = 0;
+            if (!parse_nonneg_id(argv[++i], id)) {
+                std::cerr << "Invalid --user-ns-gid value\n";
+                return 2;
+            }
+            config.user_ns_gid = static_cast<gid_t>(id);
+        } else if (arg == "--user-ns-host-uid" && i + 1 < argc) {
+            unsigned int id = 0;
+            if (!parse_nonneg_id(argv[++i], id)) {
+                std::cerr << "Invalid --user-ns-host-uid value\n";
+                return 2;
+            }
+            config.user_ns_host_uid = static_cast<uid_t>(id);
+        } else if (arg == "--user-ns-host-gid" && i + 1 < argc) {
+            unsigned int id = 0;
+            if (!parse_nonneg_id(argv[++i], id)) {
+                std::cerr << "Invalid --user-ns-host-gid value\n";
+                return 2;
+            }
+            config.user_ns_host_gid = static_cast<gid_t>(id);
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             return 0;
@@ -136,7 +186,11 @@ int main(int argc, char* argv[]) {
         config.args.emplace_back(argv[i]);
     }
 
-    std::cerr << "[safebox-run] WARNING: Step 2 launcher only — isolation is NOT enabled yet.\n";
+    if (config.enable_user_ns) {
+        std::cerr << "[safebox-run] Isolation requested: user_ns only (mount/PID/net/Landlock/seccomp not enabled yet).\n";
+    } else {
+        std::cerr << "[safebox-run] WARNING: isolation is NOT enabled for this run.\n";
+    }
 
     safebox::LaunchResult result = safebox::run_process(config);
     print_result_json(result);

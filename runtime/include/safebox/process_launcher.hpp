@@ -1,11 +1,23 @@
 #pragma once
 
+#include <sys/types.h>
+
 #include <chrono>
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace safebox {
+
+struct IsolationStatus {
+    bool user_ns{false};
+    bool mount_ns{false};
+    bool pid_ns{false};
+    bool net_ns{false};
+    bool landlock{false};
+    bool seccomp{false};
+};
 
 struct LaunchConfig {
     // Absolute path to executable invoked via execve(2) (no shell interpretation).
@@ -23,6 +35,18 @@ struct LaunchConfig {
     // Excess output is drained and discarded so the child does not deadlock on
     // a full pipe buffer.
     std::size_t max_output_bytes{1024 * 1024};
+    // When true, spawn the child in a new rootless user namespace (CLONE_NEWUSER)
+    // and fail closed if creation, UID/GID mapping, or child verification fails.
+    bool enable_user_ns{false};
+    // Optional inside-namespace UID/GID. Defaults to the invoking user's
+    // geteuid()/getegid() so candidate code keeps a non-zero UID/GID.
+    std::optional<uid_t> user_ns_uid;
+    std::optional<gid_t> user_ns_gid;
+    // Optional host-side UID/GID written into /proc/<pid>/{uid,gid}_map.
+    // Defaults to geteuid()/getegid(). Non-matching values are rejected by the
+    // kernel with EPERM for unprivileged callers.
+    std::optional<uid_t> user_ns_host_uid;
+    std::optional<gid_t> user_ns_host_gid;
 };
 
 struct LaunchResult {
@@ -36,7 +60,9 @@ struct LaunchResult {
     bool signaled{false};
     int term_signal{0};
     std::chrono::milliseconds elapsed{0};
-    // Non-empty when the launcher itself failed (invalid config, fork/pipe/exec error).
+    // Restrictions verified as established before candidate execve(2).
+    IsolationStatus isolation;
+    // Non-empty when the launcher itself failed (invalid config, fork/clone/pipe/mapping/exec error).
     std::string error_message;
 
     [[nodiscard]] bool ok() const noexcept { return error_message.empty(); }
