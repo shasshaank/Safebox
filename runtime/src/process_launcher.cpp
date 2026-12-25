@@ -9,6 +9,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -26,6 +27,8 @@ constexpr std::size_t kGuardPageSize = 4096;
 
 constexpr char kByteReady = 'R';
 constexpr char kByteGo = 'G';
+constexpr char kByteUserNsConfirmed = 'U';
+constexpr char kByteMountNsConfirmed = 'M';
 constexpr char kByteConfirmed = 'C';
 
 std::string format_errno(const std::string& context, int err) {
@@ -194,6 +197,8 @@ struct ChildContext {
     int err_write{-1};
 
     bool use_user_ns{false};
+    bool use_mount_ns{false};
+    const char* mount_tmpfs_target{nullptr};
     int ready_read{-1};
     int ready_write{-1};
     int go_read{-1};
@@ -219,7 +224,7 @@ int child_entry(void* raw_ctx) noexcept {
         if (ctx->go_write >= 0) ::close(ctx->go_write);
 
         // Phase 1: signal parent that the child is alive inside CLONE_NEWUSER
-        // and paused before any candidate execution.
+        // (and CLONE_NEWNS if requested), paused before any candidate execution.
         int write_err = 0;
         if (!write_all_exact(ctx->ready_write, &kByteReady, 1, write_err)) {
             write_child_error_and_exit(ctx->err_write, write_err);
@@ -241,6 +246,36 @@ int child_entry(void* raw_ctx) noexcept {
             ::getgid() != ctx->expected_gid || ::getegid() != ctx->expected_gid) {
             ::close(ctx->ready_write);
             write_child_error_and_exit(ctx->err_write, EPERM);
+        }
+
+        if (ctx->use_mount_ns) {
+            // Confirm user namespace setup succeeded before attempting mount
+            // namespace setup, so partial failure reports user_ns=true and
+            // mount_ns=false accurately.
+            if (!write_all_exact(ctx->ready_write, &kByteUserNsConfirmed, 1, write_err)) {
+                write_child_error_and_exit(ctx->err_write, write_err);
+            }
+
+            // Recursively make all mounts in this namespace private so no mount
+            // or unmount events propagate back to the host mount namespace.
+            if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) {
+                int err = errno;
+                ::close(ctx->ready_write);
+                write_child_error_and_exit(ctx->err_write, err);
+            }
+
+            if (ctx->mount_tmpfs_target != nullptr && ctx->mount_tmpfs_target[0] != '\0') {
+                if (::mount("tmpfs", ctx->mount_tmpfs_target, "tmpfs",
+                            MS_NOSUID | MS_NODEV, "size=16m,mode=0700") != 0) {
+                    int err = errno;
+                    ::close(ctx->ready_write);
+                    write_child_error_and_exit(ctx->err_write, err);
+                }
+            }
+
+            if (!write_all_exact(ctx->ready_write, &kByteMountNsConfirmed, 1, write_err)) {
+                write_child_error_and_exit(ctx->err_write, write_err);
+            }
         }
     }
 
@@ -270,8 +305,7 @@ int child_entry(void* raw_ctx) noexcept {
     }
 
     if (ctx->use_user_ns) {
-        // Phase 3: confirm mapping verification and all child setup completed
-        // before calling execve(2).
+        // Phase 3: confirm all pre-exec setup completed before execve(2).
         int write_err = 0;
         if (!write_all_exact(ctx->ready_write, &kByteConfirmed, 1, write_err)) {
             write_child_error_and_exit(ctx->err_write, write_err);
@@ -426,6 +460,26 @@ LaunchResult run_process(const LaunchConfig& config) {
     }
     envp.push_back(nullptr);
 
+    if (config.enable_mount_ns && !config.enable_user_ns) {
+        result.error_message =
+            "mount namespace isolation requires enable_user_ns for rootless operation";
+        return result;
+    }
+    if (!config.mount_tmpfs_target.empty()) {
+        if (!config.enable_mount_ns) {
+            result.error_message = "mount_tmpfs_target requires enable_mount_ns";
+            return result;
+        }
+        const bool is_abs = config.mount_tmpfs_target.front() == '/';
+        const bool has_non_slash =
+            config.mount_tmpfs_target.find_first_not_of('/') != std::string::npos;
+        if (!is_abs || !has_non_slash) {
+            result.error_message =
+                "mount_tmpfs_target must be a non-root absolute directory path";
+            return result;
+        }
+    }
+
     // Capture invoking UID/GID for rootless user namespace mapping.
     const uid_t host_euid = ::geteuid();
     const gid_t host_egid = ::getegid();
@@ -480,6 +534,9 @@ LaunchResult run_process(const LaunchConfig& config) {
     ctx.err_read = err_read.get();
     ctx.err_write = err_write.get();
     ctx.use_user_ns = config.enable_user_ns;
+    ctx.use_mount_ns = config.enable_mount_ns;
+    ctx.mount_tmpfs_target =
+        config.mount_tmpfs_target.empty() ? nullptr : config.mount_tmpfs_target.c_str();
     ctx.ready_read = ready_read.get();
     ctx.ready_write = ready_write.get();
     ctx.go_read = go_read.get();
@@ -506,11 +563,20 @@ LaunchResult run_process(const LaunchConfig& config) {
         }
         char* stack_top = static_cast<char*>(child_stack.get()) + child_stack.size();
 
-        // Fail closed: never fall back to fork(2) outside CLONE_NEWUSER.
+        // Fail closed: never fall back to fork(2) outside requested namespaces.
         // Without CLONE_VM the child runs in a separate address space.
-        pid = ::clone(&child_entry, stack_top, CLONE_NEWUSER | SIGCHLD, &ctx);
+        // When CLONE_NEWUSER | CLONE_NEWNS are passed together, Linux creates
+        // the user namespace first so it owns the new mount namespace.
+        int clone_flags = CLONE_NEWUSER | SIGCHLD;
+        if (config.enable_mount_ns) {
+            clone_flags |= CLONE_NEWNS;
+        }
+        pid = ::clone(&child_entry, stack_top, clone_flags, &ctx);
         if (pid < 0) {
-            result.error_message = format_errno("clone(CLONE_NEWUSER)", errno);
+            const std::string label = config.enable_mount_ns
+                ? "clone(CLONE_NEWUSER|CLONE_NEWNS)"
+                : "clone(CLONE_NEWUSER)";
+            result.error_message = format_errno(label, errno);
             return result;
         }
     } else {
@@ -612,8 +678,56 @@ LaunchResult run_process(const LaunchConfig& config) {
         }
         go_write.reset();
 
-        // Phase 3: do NOT report user_ns = true until the child verifies its
-        // mapped UID/GID inside the namespace and completes all pre-exec setup.
+        if (config.enable_mount_ns) {
+            // Confirm user namespace UID/GID verification completed first so a
+            // subsequent mount failure reports user_ns=true, mount_ns=false.
+            if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
+                                         sync_err)) {
+                if (timed_out) {
+                    result.timed_out = true;
+                    result.error_message = "timed out waiting for user namespace verification";
+                } else if (eof) {
+                    read_child_errno_if_any("user namespace verification failed");
+                } else {
+                    result.error_message = sync_err;
+                }
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+            if (sync_byte != kByteUserNsConfirmed) {
+                result.error_message = "unexpected user namespace verification byte";
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+            result.isolation.user_ns = true;
+
+            // Wait for MS_REC | MS_PRIVATE (and optional tmpfs mount) confirmation.
+            if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
+                                         sync_err)) {
+                if (timed_out) {
+                    result.timed_out = true;
+                    result.error_message = "timed out waiting for mount namespace setup";
+                } else if (eof) {
+                    read_child_errno_if_any("mount namespace setup failed");
+                } else {
+                    result.error_message = sync_err;
+                }
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+            if (sync_byte != kByteMountNsConfirmed) {
+                result.error_message = "unexpected mount namespace confirmation byte";
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+            result.isolation.mount_ns = true;
+        }
+
+        // Phase 3: wait for final pre-exec child setup confirmation.
         if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
                                      sync_err)) {
             if (timed_out) {

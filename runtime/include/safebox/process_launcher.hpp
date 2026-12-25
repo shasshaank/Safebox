@@ -47,6 +47,15 @@ struct LaunchConfig {
     // kernel with EPERM for unprivileged callers.
     std::optional<uid_t> user_ns_host_uid;
     std::optional<gid_t> user_ns_host_gid;
+    // When true, spawn the child in a new mount namespace (CLONE_NEWNS) inside
+    // the user namespace and recursively mark mount propagation MS_PRIVATE.
+    // Requires enable_user_ns=true for rootless execution.
+    // Note: CLONE_NEWNS alone does NOT restrict access to host files.
+    bool enable_mount_ns{false};
+    // Optional absolute path to an existing directory on which to mount a
+    // bounded temporary tmpfs (size=16m,mode=0700,MS_NOSUID|MS_NODEV) inside
+    // the private mount namespace. Requires enable_mount_ns=true.
+    std::string mount_tmpfs_target;
 };
 
 struct LaunchResult {
