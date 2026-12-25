@@ -10,6 +10,7 @@
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -30,6 +31,7 @@ constexpr char kByteGo = 'G';
 constexpr char kByteUserNsConfirmed = 'U';
 constexpr char kByteMountNsConfirmed = 'M';
 constexpr char kBytePidNsConfirmed = 'P';
+constexpr char kByteNetNsConfirmed = 'N';
 constexpr char kByteConfirmed = 'C';
 
 std::string format_errno(const std::string& context, int err) {
@@ -105,6 +107,25 @@ bool write_proc_file(const std::string& path, const std::string& content, std::s
         error = format_errno("write(" + path + ")", write_err);
         return false;
     }
+    return true;
+}
+
+bool get_namespace_id(const char* path, dev_t& dev_out, ino_t& ino_out, int& err_out) noexcept {
+    int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        err_out = errno;
+        return false;
+    }
+    struct stat st{};
+    const int rc = ::fstat(fd, &st);
+    const int stat_err = errno;
+    ::close(fd);
+    if (rc != 0) {
+        err_out = stat_err;
+        return false;
+    }
+    dev_out = st.st_dev;
+    ino_out = st.st_ino;
     return true;
 }
 
@@ -200,6 +221,9 @@ struct ChildContext {
     bool use_user_ns{false};
     bool use_mount_ns{false};
     bool use_pid_ns{false};
+    bool use_net_ns{false};
+    dev_t parent_net_dev{0};
+    ino_t parent_net_ino{0};
     const char* mount_tmpfs_target{nullptr};
     int ready_read{-1};
     int ready_write{-1};
@@ -250,7 +274,7 @@ int child_entry(void* raw_ctx) noexcept {
             write_child_error_and_exit(ctx->err_write, EPERM);
         }
 
-        if (ctx->use_mount_ns || ctx->use_pid_ns) {
+        if (ctx->use_mount_ns || ctx->use_pid_ns || ctx->use_net_ns) {
             // Confirm user namespace setup succeeded before attempting subsequent
             // namespace setup, so partial failures report each layer accurately.
             if (!write_all_exact(ctx->ready_write, &kByteUserNsConfirmed, 1, write_err)) {
@@ -289,6 +313,25 @@ int child_entry(void* raw_ctx) noexcept {
                 write_child_error_and_exit(ctx->err_write, EINVAL);
             }
             if (!write_all_exact(ctx->ready_write, &kBytePidNsConfirmed, 1, write_err)) {
+                write_child_error_and_exit(ctx->err_write, write_err);
+            }
+        }
+
+        if (ctx->use_net_ns) {
+            // Verify the child's /proc/self/ns/net identity (st_dev, st_ino)
+            // actually differs from the parent's network namespace.
+            dev_t child_net_dev = 0;
+            ino_t child_net_ino = 0;
+            int ns_err = 0;
+            if (!get_namespace_id("/proc/self/ns/net", child_net_dev, child_net_ino, ns_err)) {
+                ::close(ctx->ready_write);
+                write_child_error_and_exit(ctx->err_write, ns_err);
+            }
+            if (child_net_dev == ctx->parent_net_dev && child_net_ino == ctx->parent_net_ino) {
+                ::close(ctx->ready_write);
+                write_child_error_and_exit(ctx->err_write, EPERM);
+            }
+            if (!write_all_exact(ctx->ready_write, &kByteNetNsConfirmed, 1, write_err)) {
                 write_child_error_and_exit(ctx->err_write, write_err);
             }
         }
@@ -485,6 +528,11 @@ LaunchResult run_process(const LaunchConfig& config) {
             "PID namespace isolation requires enable_user_ns for rootless operation";
         return result;
     }
+    if (config.enable_net_ns && !config.enable_user_ns) {
+        result.error_message =
+            "network namespace isolation requires enable_user_ns for rootless operation";
+        return result;
+    }
     if (!config.mount_tmpfs_target.empty()) {
         if (!config.enable_mount_ns) {
             result.error_message = "mount_tmpfs_target requires enable_mount_ns";
@@ -553,9 +601,22 @@ LaunchResult run_process(const LaunchConfig& config) {
     ctx.stderr_write = stderr_write.get();
     ctx.err_read = err_read.get();
     ctx.err_write = err_write.get();
+    dev_t parent_net_dev = 0;
+    ino_t parent_net_ino = 0;
+    if (config.enable_net_ns) {
+        int ns_err = 0;
+        if (!get_namespace_id("/proc/self/ns/net", parent_net_dev, parent_net_ino, ns_err)) {
+            result.error_message = format_errno("stat(/proc/self/ns/net)", ns_err);
+            return result;
+        }
+    }
+
     ctx.use_user_ns = config.enable_user_ns;
     ctx.use_mount_ns = config.enable_mount_ns;
     ctx.use_pid_ns = config.enable_pid_ns;
+    ctx.use_net_ns = config.enable_net_ns;
+    ctx.parent_net_dev = parent_net_dev;
+    ctx.parent_net_ino = parent_net_ino;
     ctx.mount_tmpfs_target =
         config.mount_tmpfs_target.empty() ? nullptr : config.mount_tmpfs_target.c_str();
     ctx.ready_read = ready_read.get();
@@ -597,6 +658,10 @@ LaunchResult run_process(const LaunchConfig& config) {
         if (config.enable_pid_ns) {
             clone_flags |= CLONE_NEWPID;
             label += "|CLONE_NEWPID";
+        }
+        if (config.enable_net_ns) {
+            clone_flags |= CLONE_NEWNET;
+            label += "|CLONE_NEWNET";
         }
         label += ")";
         pid = ::clone(&child_entry, stack_top, clone_flags, &ctx);
@@ -704,9 +769,9 @@ LaunchResult run_process(const LaunchConfig& config) {
         }
         go_write.reset();
 
-        if (config.enable_mount_ns || config.enable_pid_ns) {
+        if (config.enable_mount_ns || config.enable_pid_ns || config.enable_net_ns) {
             // Confirm user namespace UID/GID verification completed first so a
-            // subsequent mount or PID failure reports user_ns=true accurately.
+            // subsequent namespace failure reports user_ns=true accurately.
             if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
                                          sync_err)) {
                 if (timed_out) {
@@ -778,6 +843,31 @@ LaunchResult run_process(const LaunchConfig& config) {
                 return result;
             }
             result.isolation.pid_ns = true;
+        }
+
+        if (config.enable_net_ns) {
+            // Wait for child to confirm /proc/self/ns/net differs from parent.
+            if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
+                                         sync_err)) {
+                if (timed_out) {
+                    result.timed_out = true;
+                    result.error_message = "timed out waiting for network namespace confirmation";
+                } else if (eof) {
+                    read_child_errno_if_any("network namespace setup failed");
+                } else {
+                    result.error_message = sync_err;
+                }
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+            if (sync_byte != kByteNetNsConfirmed) {
+                result.error_message = "unexpected network namespace confirmation byte";
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+            result.isolation.net_ns = true;
         }
 
         // Phase 3: wait for final pre-exec child setup confirmation.

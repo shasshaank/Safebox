@@ -40,7 +40,7 @@ void print_usage(const char* prog) {
               << " [--env KEY=VALUE]... [--user-ns]"
               << " [--user-ns-uid N] [--user-ns-gid N]"
               << " [--user-ns-host-uid N] [--user-ns-host-gid N]"
-              << " [--mount-ns] [--mount-tmpfs DIR] [--pid-ns]"
+              << " [--mount-ns] [--mount-tmpfs DIR] [--pid-ns] [--net-ns]"
               << " -- <executable> [args...]\n";
 }
 
@@ -174,6 +174,8 @@ int main(int argc, char* argv[]) {
             config.mount_tmpfs_target = argv[++i];
         } else if (arg == "--pid-ns") {
             config.enable_pid_ns = true;
+        } else if (arg == "--net-ns") {
+            config.enable_net_ns = true;
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             return 0;
@@ -194,7 +196,8 @@ int main(int argc, char* argv[]) {
         config.args.emplace_back(argv[i]);
     }
 
-    if (config.enable_user_ns || config.enable_mount_ns || config.enable_pid_ns) {
+    if (config.enable_user_ns || config.enable_mount_ns || config.enable_pid_ns ||
+        config.enable_net_ns) {
         std::string requested;
         auto append = [&](std::string_view name) {
             if (!requested.empty()) {
@@ -205,11 +208,13 @@ int main(int argc, char* argv[]) {
         if (config.enable_user_ns) append("user_ns");
         if (config.enable_mount_ns) append("mount_ns");
         if (config.enable_pid_ns) append("pid_ns");
+        if (config.enable_net_ns) append("net_ns");
         std::cerr << "[safebox-run] Isolation requested: " << requested;
-        if ((config.enable_mount_ns || config.enable_pid_ns) && !config.enable_user_ns) {
+        if ((config.enable_mount_ns || config.enable_pid_ns || config.enable_net_ns) &&
+            !config.enable_user_ns) {
             std::cerr << " (will fail closed without --user-ns).\n";
         } else {
-            std::cerr << " (note: host filesystem and /proc are not isolated; net/Landlock/seccomp not enabled yet).\n";
+            std::cerr << " (note: host filesystem and /proc are not isolated; Landlock/seccomp not enabled yet).\n";
         }
     } else {
         std::cerr << "[safebox-run] WARNING: isolation is NOT enabled for this run.\n";

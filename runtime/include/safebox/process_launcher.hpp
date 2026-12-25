@@ -62,6 +62,11 @@ struct LaunchConfig {
     // outside using its ancestor-namespace PID. Requires enable_user_ns=true.
     // Note: /proc is not remounted in this milestone.
     bool enable_pid_ns{false};
+    // When true, spawn the child in a new isolated network namespace
+    // (CLONE_NEWNET) inside the user namespace. No host interfaces, routes,
+    // veth pairs, bridges, NAT, or DNS are configured, and loopback is left in
+    // its kernel default state (DOWN). Requires enable_user_ns=true.
+    bool enable_net_ns{false};
 };
 
 struct LaunchResult {

@@ -28,11 +28,11 @@ runtime.
 
 | Feature | Status | Details |
 | --- | --- | --- |
-| User namespace (`CLONE_NEWUSER`) | Verified by host check | Creation tested successfully on the host outside restricted agent shells. `/proc/sys/user/max_user_namespaces` is `2147483647`. |
-| Mount namespace (`CLONE_NEWNS`) | Verified by host check | Creation tested successfully on the host. |
-| PID namespace (`CLONE_NEWPID`) | Verified by host check | Creation tested successfully on the host. |
-| Network namespace (`CLONE_NEWNET`) | Verified by host check | Creation tested successfully on the host. |
-| Landlock ABI version | Verified at runtime | `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` returns ABI **6** (`errno = 0`). Optional ABI rights must still be queried/masked against the runtime-returned ABI version. |
+| User namespace (`CLONE_NEWUSER`) | Verified in SafeBox runtime | Implemented via `clone(2)` with UID/GID mapping and `setgroups=deny`; verified on the RHEL 9 host (`/proc/sys/user/max_user_namespaces` is `2147483647`). |
+| Mount namespace (`CLONE_NEWNS`) | Verified in SafeBox runtime | Implemented with recursive `MS_REC \| MS_PRIVATE` propagation and optional bounded `tmpfs` mount; verified on the RHEL 9 host. Does not hide host files by itself. |
+| PID namespace (`CLONE_NEWPID`) | Verified in SafeBox runtime | Candidate runs as PID 1 inside the namespace (`getppid() == 0`), supervised from outside by ancestor PID; verified on the RHEL 9 host. `/proc` is not remounted yet. |
+| Network namespace (`CLONE_NEWNET`) | Verified in SafeBox runtime | Verified on the RHEL 9 host via `tests/integration/test_net_ns.py`: distinct `/proc/self/ns/net` `(st_dev, st_ino)`, only `lo` present in `/proc/net/dev`, no host IPv4/IPv6 routes, loopback left **DOWN** (`IFF_LOOPBACK` only, flags `0x8`, `IFF_UP` unset), and TCP `connect()` to both `192.0.2.1:80` and `127.0.0.1:1` fails with `ENETUNREACH`. No veth/NAT/bridge/DNS or controlled network access is implemented. |
+| Landlock ABI version | Verified at runtime | `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` returns ABI **6** (`errno = 0`). Optional ABI rights must still be queried/masked against the runtime-returned ABI version. SafeBox Landlock rules are not yet implemented. |
 
 ### Enabled in Kernel Config or Present Only (Not Yet Exercised by SafeBox)
 
