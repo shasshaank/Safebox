@@ -56,9 +56,16 @@ struct LaunchConfig {
     // bounded temporary tmpfs (size=16m,mode=0700,MS_NOSUID|MS_NODEV) inside
     // the private mount namespace. Requires enable_mount_ns=true.
     std::string mount_tmpfs_target;
+    // When true, spawn the child in a new PID namespace (CLONE_NEWPID) inside
+    // the user namespace. The child runs directly as PID 1 inside the new
+    // namespace so candidate sees PID 1, while the parent supervises it from
+    // outside using its ancestor-namespace PID. Requires enable_user_ns=true.
+    // Note: /proc is not remounted in this milestone.
+    bool enable_pid_ns{false};
 };
 
 struct LaunchResult {
+    pid_t child_pid{-1};
     std::string stdout_data;
     std::string stderr_data;
     bool stdout_truncated{false};

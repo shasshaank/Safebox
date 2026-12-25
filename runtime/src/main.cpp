@@ -40,7 +40,7 @@ void print_usage(const char* prog) {
               << " [--env KEY=VALUE]... [--user-ns]"
               << " [--user-ns-uid N] [--user-ns-gid N]"
               << " [--user-ns-host-uid N] [--user-ns-host-gid N]"
-              << " [--mount-ns] [--mount-tmpfs DIR]"
+              << " [--mount-ns] [--mount-tmpfs DIR] [--pid-ns]"
               << " -- <executable> [args...]\n";
 }
 
@@ -79,6 +79,7 @@ void print_result_json(const safebox::LaunchResult& res) {
     std::cout << "{\n"
               << "  \"ok\": " << (res.ok() ? "true" : "false") << ",\n"
               << "  \"error\": \"" << json_escape(res.error_message) << "\",\n"
+              << "  \"child_pid\": " << res.child_pid << ",\n"
               << "  \"exited\": " << (res.exited ? "true" : "false") << ",\n"
               << "  \"exit_code\": " << res.exit_code << ",\n"
               << "  \"signaled\": " << (res.signaled ? "true" : "false") << ",\n"
@@ -171,6 +172,8 @@ int main(int argc, char* argv[]) {
             config.enable_mount_ns = true;
         } else if (arg == "--mount-tmpfs" && i + 1 < argc) {
             config.mount_tmpfs_target = argv[++i];
+        } else if (arg == "--pid-ns") {
+            config.enable_pid_ns = true;
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             return 0;
@@ -191,13 +194,23 @@ int main(int argc, char* argv[]) {
         config.args.emplace_back(argv[i]);
     }
 
-    if (config.enable_user_ns && config.enable_mount_ns) {
-        std::cerr << "[safebox-run] Isolation requested: user_ns + mount_ns "
-                  << "(note: mount_ns alone does not hide host files; PID/net/Landlock/seccomp not enabled yet).\n";
-    } else if (config.enable_user_ns) {
-        std::cerr << "[safebox-run] Isolation requested: user_ns only (mount/PID/net/Landlock/seccomp not enabled yet).\n";
-    } else if (config.enable_mount_ns) {
-        std::cerr << "[safebox-run] Isolation requested: mount_ns (will fail closed without --user-ns).\n";
+    if (config.enable_user_ns || config.enable_mount_ns || config.enable_pid_ns) {
+        std::string requested;
+        auto append = [&](std::string_view name) {
+            if (!requested.empty()) {
+                requested += " + ";
+            }
+            requested += name;
+        };
+        if (config.enable_user_ns) append("user_ns");
+        if (config.enable_mount_ns) append("mount_ns");
+        if (config.enable_pid_ns) append("pid_ns");
+        std::cerr << "[safebox-run] Isolation requested: " << requested;
+        if ((config.enable_mount_ns || config.enable_pid_ns) && !config.enable_user_ns) {
+            std::cerr << " (will fail closed without --user-ns).\n";
+        } else {
+            std::cerr << " (note: host filesystem and /proc are not isolated; net/Landlock/seccomp not enabled yet).\n";
+        }
     } else {
         std::cerr << "[safebox-run] WARNING: isolation is NOT enabled for this run.\n";
     }

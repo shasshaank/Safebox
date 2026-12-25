@@ -29,6 +29,7 @@ constexpr char kByteReady = 'R';
 constexpr char kByteGo = 'G';
 constexpr char kByteUserNsConfirmed = 'U';
 constexpr char kByteMountNsConfirmed = 'M';
+constexpr char kBytePidNsConfirmed = 'P';
 constexpr char kByteConfirmed = 'C';
 
 std::string format_errno(const std::string& context, int err) {
@@ -198,6 +199,7 @@ struct ChildContext {
 
     bool use_user_ns{false};
     bool use_mount_ns{false};
+    bool use_pid_ns{false};
     const char* mount_tmpfs_target{nullptr};
     int ready_read{-1};
     int ready_write{-1};
@@ -248,14 +250,15 @@ int child_entry(void* raw_ctx) noexcept {
             write_child_error_and_exit(ctx->err_write, EPERM);
         }
 
-        if (ctx->use_mount_ns) {
-            // Confirm user namespace setup succeeded before attempting mount
-            // namespace setup, so partial failure reports user_ns=true and
-            // mount_ns=false accurately.
+        if (ctx->use_mount_ns || ctx->use_pid_ns) {
+            // Confirm user namespace setup succeeded before attempting subsequent
+            // namespace setup, so partial failures report each layer accurately.
             if (!write_all_exact(ctx->ready_write, &kByteUserNsConfirmed, 1, write_err)) {
                 write_child_error_and_exit(ctx->err_write, write_err);
             }
+        }
 
+        if (ctx->use_mount_ns) {
             // Recursively make all mounts in this namespace private so no mount
             // or unmount events propagate back to the host mount namespace.
             if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) {
@@ -274,6 +277,18 @@ int child_entry(void* raw_ctx) noexcept {
             }
 
             if (!write_all_exact(ctx->ready_write, &kByteMountNsConfirmed, 1, write_err)) {
+                write_child_error_and_exit(ctx->err_write, write_err);
+            }
+        }
+
+        if (ctx->use_pid_ns) {
+            // Verify the child actually entered a new PID namespace as PID 1.
+            // (On Linux, glibc getpid(2) does not cache PIDs since 2.25.)
+            if (::getpid() != 1) {
+                ::close(ctx->ready_write);
+                write_child_error_and_exit(ctx->err_write, EINVAL);
+            }
+            if (!write_all_exact(ctx->ready_write, &kBytePidNsConfirmed, 1, write_err)) {
                 write_child_error_and_exit(ctx->err_write, write_err);
             }
         }
@@ -465,6 +480,11 @@ LaunchResult run_process(const LaunchConfig& config) {
             "mount namespace isolation requires enable_user_ns for rootless operation";
         return result;
     }
+    if (config.enable_pid_ns && !config.enable_user_ns) {
+        result.error_message =
+            "PID namespace isolation requires enable_user_ns for rootless operation";
+        return result;
+    }
     if (!config.mount_tmpfs_target.empty()) {
         if (!config.enable_mount_ns) {
             result.error_message = "mount_tmpfs_target requires enable_mount_ns";
@@ -535,6 +555,7 @@ LaunchResult run_process(const LaunchConfig& config) {
     ctx.err_write = err_write.get();
     ctx.use_user_ns = config.enable_user_ns;
     ctx.use_mount_ns = config.enable_mount_ns;
+    ctx.use_pid_ns = config.enable_pid_ns;
     ctx.mount_tmpfs_target =
         config.mount_tmpfs_target.empty() ? nullptr : config.mount_tmpfs_target.c_str();
     ctx.ready_read = ready_read.get();
@@ -565,17 +586,21 @@ LaunchResult run_process(const LaunchConfig& config) {
 
         // Fail closed: never fall back to fork(2) outside requested namespaces.
         // Without CLONE_VM the child runs in a separate address space.
-        // When CLONE_NEWUSER | CLONE_NEWNS are passed together, Linux creates
-        // the user namespace first so it owns the new mount namespace.
+        // When CLONE_NEWUSER is combined with CLONE_NEWNS / CLONE_NEWPID, Linux
+        // creates the user namespace first so it owns the other new namespaces.
         int clone_flags = CLONE_NEWUSER | SIGCHLD;
+        std::string label = "clone(CLONE_NEWUSER";
         if (config.enable_mount_ns) {
             clone_flags |= CLONE_NEWNS;
+            label += "|CLONE_NEWNS";
         }
+        if (config.enable_pid_ns) {
+            clone_flags |= CLONE_NEWPID;
+            label += "|CLONE_NEWPID";
+        }
+        label += ")";
         pid = ::clone(&child_entry, stack_top, clone_flags, &ctx);
         if (pid < 0) {
-            const std::string label = config.enable_mount_ns
-                ? "clone(CLONE_NEWUSER|CLONE_NEWNS)"
-                : "clone(CLONE_NEWUSER)";
             result.error_message = format_errno(label, errno);
             return result;
         }
@@ -591,6 +616,7 @@ LaunchResult run_process(const LaunchConfig& config) {
     }
 
     // --- Parent process ---
+    result.child_pid = pid;
     ChildProcessGuard guard(pid);
     // Eliminate the fork/clone race with setpgid(0, 0) in the child.
     if (::setpgid(pid, pid) != 0 && errno != EACCES && errno != ESRCH) {
@@ -678,9 +704,9 @@ LaunchResult run_process(const LaunchConfig& config) {
         }
         go_write.reset();
 
-        if (config.enable_mount_ns) {
+        if (config.enable_mount_ns || config.enable_pid_ns) {
             // Confirm user namespace UID/GID verification completed first so a
-            // subsequent mount failure reports user_ns=true, mount_ns=false.
+            // subsequent mount or PID failure reports user_ns=true accurately.
             if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
                                          sync_err)) {
                 if (timed_out) {
@@ -702,7 +728,9 @@ LaunchResult run_process(const LaunchConfig& config) {
                 return result;
             }
             result.isolation.user_ns = true;
+        }
 
+        if (config.enable_mount_ns) {
             // Wait for MS_REC | MS_PRIVATE (and optional tmpfs mount) confirmation.
             if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
                                          sync_err)) {
@@ -725,6 +753,31 @@ LaunchResult run_process(const LaunchConfig& config) {
                 return result;
             }
             result.isolation.mount_ns = true;
+        }
+
+        if (config.enable_pid_ns) {
+            // Wait for child to confirm getpid() == 1 inside the new PID namespace.
+            if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
+                                         sync_err)) {
+                if (timed_out) {
+                    result.timed_out = true;
+                    result.error_message = "timed out waiting for PID namespace confirmation";
+                } else if (eof) {
+                    read_child_errno_if_any("PID namespace setup failed");
+                } else {
+                    result.error_message = sync_err;
+                }
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+            if (sync_byte != kBytePidNsConfirmed) {
+                result.error_message = "unexpected PID namespace confirmation byte";
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+            result.isolation.pid_ns = true;
         }
 
         // Phase 3: wait for final pre-exec child setup confirmation.
