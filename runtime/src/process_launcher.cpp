@@ -33,6 +33,7 @@ constexpr char kByteMountNsConfirmed = 'M';
 constexpr char kBytePidNsConfirmed = 'P';
 constexpr char kByteNetNsConfirmed = 'N';
 constexpr char kByteLandlockConfirmed = 'L';
+constexpr char kByteRlimitsConfirmed = 'r';
 constexpr char kByteSeccompConfirmed = 'S';
 constexpr char kByteConfirmed = 'C';
 
@@ -225,11 +226,14 @@ struct ChildContext {
     bool use_pid_ns{false};
     bool use_net_ns{false};
     bool use_landlock{false};
+    bool use_rlimits{false};
     bool use_seccomp{false};
     bool use_sync_pipe{false};
+    bool use_go_pipe{false};
     const LandlockRuleRaw* landlock_rules{nullptr};
     std::size_t landlock_rule_count{0};
     int landlock_min_abi{1};
+    RlimitSpecRaw rlimits;
     SeccompProfile seccomp_profile{SeccompProfile::Disabled};
     dev_t parent_net_dev{0};
     ino_t parent_net_ino{0};
@@ -255,18 +259,19 @@ int child_entry(void* raw_ctx) noexcept {
     if (ctx->err_read >= 0) ::close(ctx->err_read);
     if (ctx->use_sync_pipe && ctx->ready_read >= 0) ::close(ctx->ready_read);
 
-    if (ctx->use_user_ns) {
+    if (ctx->use_go_pipe) {
         if (ctx->go_write >= 0) ::close(ctx->go_write);
 
         // Phase 1: signal parent that the child is alive inside requested
-        // namespaces, paused before any candidate execution.
+        // namespaces and paused before cgroup attach / UID-GID mapping / execve.
         int write_err = 0;
         if (!write_all_exact(ctx->ready_write, &kByteReady, 1, write_err)) {
             write_child_error_and_exit(ctx->err_write, write_err);
         }
 
-        // Phase 2: wait for parent to finish writing uid_map, setgroups="deny",
-        // and gid_map. EOF or any byte other than 'G' aborts immediately.
+        // Phase 2: wait for parent to finish cgroup attachment and (if enabled)
+        // writing uid_map, setgroups="deny", and gid_map. EOF or any byte other
+        // than 'G' aborts immediately.
         char go_byte = '\0';
         if (!read_all_exact_no_timeout(ctx->go_read, &go_byte, 1) || go_byte != kByteGo) {
             ::close(ctx->go_read);
@@ -274,7 +279,10 @@ int child_entry(void* raw_ctx) noexcept {
             ::_exit(126);
         }
         ::close(ctx->go_read);
+    }
 
+    if (ctx->use_user_ns) {
+        int write_err = 0;
         // Confirm the kernel applied the expected UID/GID mapping inside this
         // user namespace before proceeding.
         if (::getuid() != ctx->expected_uid || ::geteuid() != ctx->expected_uid ||
@@ -284,7 +292,7 @@ int child_entry(void* raw_ctx) noexcept {
         }
 
         if (ctx->use_mount_ns || ctx->use_pid_ns || ctx->use_net_ns ||
-            ctx->use_landlock || ctx->use_seccomp) {
+            ctx->use_landlock || ctx->use_rlimits || ctx->use_seccomp) {
             // Confirm user namespace setup succeeded before attempting subsequent
             // isolation layers, so partial failures report each layer accurately.
             if (!write_all_exact(ctx->ready_write, &kByteUserNsConfirmed, 1, write_err)) {
@@ -382,6 +390,20 @@ int child_entry(void* raw_ctx) noexcept {
         }
         int write_err = 0;
         if (!write_all_exact(ctx->ready_write, &kByteLandlockConfirmed, 1, write_err)) {
+            write_child_error_and_exit(ctx->err_write, write_err);
+        }
+    }
+
+    if (ctx->use_rlimits) {
+        std::uint8_t applied_mask = 0;
+        int rl_err = 0;
+        if (!apply_rlimits(ctx->rlimits, applied_mask, rl_err)) {
+            if (ctx->ready_write >= 0) ::close(ctx->ready_write);
+            write_child_error_and_exit(ctx->err_write, rl_err);
+        }
+        const char msg[2]{kByteRlimitsConfirmed, static_cast<char>(applied_mask)};
+        int write_err = 0;
+        if (!write_all_exact(ctx->ready_write, msg, sizeof(msg), write_err)) {
             write_child_error_and_exit(ctx->err_write, write_err);
         }
     }
@@ -590,6 +612,59 @@ LaunchResult run_process(const LaunchConfig& config) {
     if (!validate_seccomp_policy(config.seccomp, result.error_message)) {
         return result;
     }
+    if (!validate_resource_policy(config.resources, result.error_message)) {
+        return result;
+    }
+
+    const bool want_cgroups =
+        config.resources.enable_cgroups || config.resources.require_cgroups ||
+        config.resources.has_any_cgroup_limit();
+    const bool want_rlimits =
+        config.resources.enable_rlimits || config.resources.require_rlimits ||
+        config.resources.has_any_rlimit();
+
+    // Declared before ChildProcessGuard so reverse destruction kills/reaps the
+    // child before cleaning up the cgroup directory.
+    CgroupScope cgroup;
+    bool cgroup_active = false;
+    if (want_cgroups) {
+        std::string cg_err;
+        cgroup_active = cgroup.setup(config.resources, result.resources, cg_err);
+        if (!cgroup_active && config.resources.require_cgroups) {
+            result.error_message = cg_err;
+            return result;
+        }
+    }
+
+    RlimitSpecRaw rlimit_spec;
+    if (want_rlimits) {
+        rlimit_spec.require_all = config.resources.require_rlimits;
+        if (config.resources.cpu_seconds.has_value()) {
+            rlimit_spec.set_cpu = true;
+            rlimit_spec.cpu_seconds = *config.resources.cpu_seconds;
+        }
+        if (config.resources.address_space_bytes.has_value()) {
+            rlimit_spec.set_as = true;
+            rlimit_spec.as_bytes = *config.resources.address_space_bytes;
+        }
+        if (config.resources.max_open_files.has_value()) {
+            rlimit_spec.set_nofile = true;
+            rlimit_spec.nofile = *config.resources.max_open_files;
+        }
+        if (config.resources.max_file_size_bytes.has_value()) {
+            rlimit_spec.set_fsize = true;
+            rlimit_spec.fsize_bytes = *config.resources.max_file_size_bytes;
+        }
+        if (config.resources.max_core_bytes.has_value()) {
+            rlimit_spec.set_core = true;
+            rlimit_spec.core_bytes = *config.resources.max_core_bytes;
+        }
+        if (config.resources.rlimit_nproc.has_value()) {
+            rlimit_spec.set_nproc = true;
+            rlimit_spec.nproc = *config.resources.rlimit_nproc;
+        }
+    }
+    const bool use_rlimits = want_rlimits && config.resources.has_any_rlimit();
 
     // Pre-build raw Landlock rule pointers before fork(2)/clone(2) so
     // child_entry() performs zero heap allocations.
@@ -632,8 +707,9 @@ LaunchResult run_process(const LaunchConfig& config) {
         return result;
     }
 
+    const bool use_go_pipe = config.enable_user_ns || cgroup_active;
     const bool use_sync_pipe =
-        config.enable_user_ns || config.landlock.enabled || config.seccomp.enabled();
+        use_go_pipe || config.landlock.enabled || use_rlimits || config.seccomp.enabled();
 
     if (use_sync_pipe) {
         if (!create_cloexec_pipe(ready_read, ready_write, result.error_message)) {
@@ -643,7 +719,7 @@ LaunchResult run_process(const LaunchConfig& config) {
             return result;
         }
     }
-    if (config.enable_user_ns) {
+    if (use_go_pipe) {
         if (!create_cloexec_pipe(go_read, go_write, result.error_message)) {
             return result;
         }
@@ -682,11 +758,14 @@ LaunchResult run_process(const LaunchConfig& config) {
     ctx.use_pid_ns = config.enable_pid_ns;
     ctx.use_net_ns = config.enable_net_ns;
     ctx.use_landlock = config.landlock.enabled;
+    ctx.use_rlimits = use_rlimits;
     ctx.use_seccomp = config.seccomp.enabled();
     ctx.use_sync_pipe = use_sync_pipe;
+    ctx.use_go_pipe = use_go_pipe;
     ctx.landlock_rules = landlock_rules_raw.empty() ? nullptr : landlock_rules_raw.data();
     ctx.landlock_rule_count = landlock_rules_raw.size();
     ctx.landlock_min_abi = config.landlock.min_abi_version;
+    ctx.rlimits = rlimit_spec;
     ctx.seccomp_profile = config.seccomp.profile;
     ctx.parent_net_dev = parent_net_dev;
     ctx.parent_net_ino = parent_net_ino;
@@ -788,15 +867,16 @@ LaunchResult run_process(const LaunchConfig& config) {
         bool timed_out = false;
         std::string sync_err;
 
-        if (config.enable_user_ns) {
-            // Phase 1: wait for child to report it is alive inside CLONE_NEWUSER.
+        if (use_go_pipe) {
+            // Phase 1: wait for child to report it is paused before cgroup
+            // attachment, UID/GID mapping, and execve(2).
             if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
                                          sync_err)) {
                 if (timed_out) {
                     result.timed_out = true;
-                    result.error_message = "timed out waiting for user namespace child readiness";
+                    result.error_message = "timed out waiting for child readiness handshake";
                 } else if (eof) {
-                    read_child_errno_if_any("child exited before user namespace ready handshake");
+                    read_child_errno_if_any("child exited before ready handshake");
                 } else {
                     result.error_message = sync_err;
                 }
@@ -806,32 +886,50 @@ LaunchResult run_process(const LaunchConfig& config) {
                 return result;
             }
             if (sync_byte != kByteReady) {
-                result.error_message = "unexpected user namespace ready handshake byte";
+                result.error_message = "unexpected child ready handshake byte";
                 go_write.reset();
                 result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - start);
                 return result;
             }
 
-            // Phase 2: configure UID map, disable setgroups(2), and configure GID map.
+            // Phase 2a: attach paused child to per-execution cgroup before it
+            // can exec or spawn descendants.
+            if (cgroup_active) {
+                std::string attach_err;
+                if (!cgroup.attach_pid(pid, attach_err)) {
+                    go_write.reset();
+                    result.error_message = "failed to attach child to cgroup: " + attach_err;
+                    result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start);
+                    return result;
+                }
+                if (result.resources.any_cgroup_applied()) {
+                    result.isolation.cgroups = true;
+                }
+            }
+
+            // Phase 2b: configure UID map, disable setgroups(2), and configure GID map.
             // Order matters on Linux >= 3.19: unprivileged callers must write "deny"
             // to /proc/<pid>/setgroups before writing /proc/<pid>/gid_map.
-            const std::string proc_base = "/proc/" + std::to_string(pid);
-            const std::string uid_map =
-                std::to_string(inside_uid) + " " + std::to_string(map_host_uid) + " 1\n";
-            const std::string gid_map =
-                std::to_string(inside_gid) + " " + std::to_string(map_host_gid) + " 1\n";
+            if (config.enable_user_ns) {
+                const std::string proc_base = "/proc/" + std::to_string(pid);
+                const std::string uid_map =
+                    std::to_string(inside_uid) + " " + std::to_string(map_host_uid) + " 1\n";
+                const std::string gid_map =
+                    std::to_string(inside_gid) + " " + std::to_string(map_host_gid) + " 1\n";
 
-            if (!write_proc_file(proc_base + "/uid_map", uid_map, result.error_message) ||
-                !write_proc_file(proc_base + "/setgroups", "deny", result.error_message) ||
-                !write_proc_file(proc_base + "/gid_map", gid_map, result.error_message)) {
-                // Closing go_write without sending 'G' ensures the child aborts
-                // immediately if still blocked on read(2); ChildProcessGuard then
-                // kills and reaps it.
-                go_write.reset();
-                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - start);
-                return result;
+                if (!write_proc_file(proc_base + "/uid_map", uid_map, result.error_message) ||
+                    !write_proc_file(proc_base + "/setgroups", "deny", result.error_message) ||
+                    !write_proc_file(proc_base + "/gid_map", gid_map, result.error_message)) {
+                    // Closing go_write without sending 'G' ensures the child aborts
+                    // immediately if still blocked on read(2); ChildProcessGuard then
+                    // kills and reaps it.
+                    go_write.reset();
+                    result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start);
+                    return result;
+                }
             }
 
             int write_err = 0;
@@ -843,9 +941,11 @@ LaunchResult run_process(const LaunchConfig& config) {
                 return result;
             }
             go_write.reset();
+        }
 
+        if (config.enable_user_ns) {
             if (config.enable_mount_ns || config.enable_pid_ns || config.enable_net_ns ||
-                config.landlock.enabled || config.seccomp.enabled()) {
+                config.landlock.enabled || use_rlimits || config.seccomp.enabled()) {
                 // Confirm user namespace UID/GID verification completed first so a
                 // subsequent layer failure reports user_ns=true accurately.
                 if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
@@ -968,6 +1068,50 @@ LaunchResult run_process(const LaunchConfig& config) {
             result.isolation.landlock = true;
         }
 
+        if (use_rlimits) {
+            if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
+                                         sync_err)) {
+                if (timed_out) {
+                    result.timed_out = true;
+                    result.error_message = "timed out waiting for rlimit setup";
+                } else if (eof) {
+                    read_child_errno_if_any("rlimit setup failed");
+                } else {
+                    result.error_message = sync_err;
+                }
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+            if (sync_byte != kByteRlimitsConfirmed) {
+                result.error_message = "unexpected rlimit confirmation byte";
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+            char mask_byte = 0;
+            if (!read_byte_with_deadline(ready_read.get(), deadline, mask_byte, eof, timed_out,
+                                         sync_err)) {
+                result.error_message = timed_out ? "timed out reading rlimit status mask" : sync_err;
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+            const auto mask = static_cast<std::uint8_t>(mask_byte);
+            auto decode = [&](bool requested, std::uint8_t bit, LimitState& out) {
+                if (requested) {
+                    out = (mask & bit) ? LimitState::Applied : LimitState::Failed;
+                }
+            };
+            decode(rlimit_spec.set_cpu, kRlimitBitCpu, result.resources.rlimit_cpu);
+            decode(rlimit_spec.set_as, kRlimitBitAs, result.resources.rlimit_as);
+            decode(rlimit_spec.set_nofile, kRlimitBitNofile, result.resources.rlimit_nofile);
+            decode(rlimit_spec.set_fsize, kRlimitBitFsize, result.resources.rlimit_fsize);
+            decode(rlimit_spec.set_core, kRlimitBitCore, result.resources.rlimit_core);
+            decode(rlimit_spec.set_nproc, kRlimitBitNproc, result.resources.rlimit_nproc);
+            result.isolation.rlimits = result.resources.any_rlimit_applied();
+        }
+
         if (config.seccomp.enabled()) {
             if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
                                          sync_err)) {
@@ -1050,6 +1194,9 @@ LaunchResult run_process(const LaunchConfig& config) {
                 }
                 ::poll(nullptr, 0, 10);
             }
+            if (cgroup_active) {
+                cgroup.kill_all(result.resources);
+            }
             kill_group_and_reap(guard, SIGKILL, result);
             child_exited = true;
             break;
@@ -1060,8 +1207,11 @@ LaunchResult run_process(const LaunchConfig& config) {
             int rc = ::waitid(P_PID, static_cast<id_t>(guard.pid()), &info,
                               WEXITED | WNOWAIT | WNOHANG);
             if (rc == 0 && info.si_pid == guard.pid()) {
-                // Leader has exited, still unreaped: kill any surviving
-                // grandchildren in its process group before reaping PID.
+                // Leader has exited, still unreaped: terminate entire cgroup
+                // (if active) and process group before reaping PID.
+                if (cgroup_active) {
+                    cgroup.kill_all(result.resources);
+                }
                 kill_group_and_reap(guard, SIGKILL, result);
                 child_exited = true;
             }
@@ -1142,6 +1292,10 @@ LaunchResult run_process(const LaunchConfig& config) {
     if (exec_err_buf.size() >= sizeof(child_exec_errno)) {
         std::memcpy(&child_exec_errno, exec_err_buf.data(), sizeof(child_exec_errno));
         result.error_message = format_errno("child setup/execve", child_exec_errno);
+    }
+
+    if (cgroup_active) {
+        cgroup.collect_telemetry_and_cleanup(result.resources);
     }
 
     result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(

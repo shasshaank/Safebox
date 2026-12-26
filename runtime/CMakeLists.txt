@@ -9,6 +9,7 @@ add_library(safebox_runtime STATIC
     src/process_launcher.cpp
     src/landlock.cpp
     src/seccomp.cpp
+    src/resources.cpp
 )
 target_include_directories(safebox_runtime PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include

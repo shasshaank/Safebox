@@ -45,6 +45,12 @@ void print_usage(const char* prog) {
               << " [--landlock-rx PATH] [--landlock-rwx PATH]"
               << " [--landlock-min-abi N]"
               << " [--seccomp] [--seccomp-profile default|disabled]"
+              << " [--cgroups] [--require-cgroups] [--cgroup-parent PATH]"
+              << " [--rlimits] [--require-rlimits]"
+              << " [--cpu-seconds N] [--cpu-quota-us N] [--cpu-period-us N]"
+              << " [--memory-bytes N] [--memory-swap-bytes N] [--address-space-bytes N]"
+              << " [--max-pids N] [--rlimit-nproc N] [--max-open-files N]"
+              << " [--max-file-size-bytes N] [--max-core-bytes N]"
               << " -- <executable> [args...]\n";
 }
 
@@ -79,7 +85,25 @@ bool parse_nonneg_id(const char* s, unsigned int& out) {
     }
 }
 
+bool parse_u64(const char* s, std::uint64_t& out) {
+    if (s == nullptr || *s == '\0' || *s == '-' || *s == '+') {
+        return false;
+    }
+    try {
+        std::size_t pos = 0;
+        unsigned long long val = std::stoull(s, &pos);
+        if (pos == 0 || s[pos] != '\0') {
+            return false;
+        }
+        out = static_cast<std::uint64_t>(val);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 void print_result_json(const safebox::LaunchResult& res) {
+    const auto& r = res.resources;
     std::cout << "{\n"
               << "  \"ok\": " << (res.ok() ? "true" : "false") << ",\n"
               << "  \"error\": \"" << json_escape(res.error_message) << "\",\n"
@@ -101,7 +125,45 @@ void print_result_json(const safebox::LaunchResult& res) {
               << "    \"pid_ns\": " << (res.isolation.pid_ns ? "true" : "false") << ",\n"
               << "    \"net_ns\": " << (res.isolation.net_ns ? "true" : "false") << ",\n"
               << "    \"landlock\": " << (res.isolation.landlock ? "true" : "false") << ",\n"
-              << "    \"seccomp\": " << (res.isolation.seccomp ? "true" : "false") << "\n"
+              << "    \"seccomp\": " << (res.isolation.seccomp ? "true" : "false") << ",\n"
+              << "    \"cgroups\": " << (res.isolation.cgroups ? "true" : "false") << ",\n"
+              << "    \"rlimits\": " << (res.isolation.rlimits ? "true" : "false") << "\n"
+              << "  },\n"
+              << "  \"resources\": {\n"
+              << "    \"cgroup_v2_mounted\": " << (r.cgroup_v2_mounted ? "true" : "false") << ",\n"
+              << "    \"cgroup_delegated\": " << (r.cgroup_delegated ? "true" : "false") << ",\n"
+              << "    \"cgroup_parent\": \"" << json_escape(r.cgroup_parent) << "\",\n"
+              << "    \"cgroup_path\": \"" << json_escape(r.cgroup_path) << "\",\n"
+              << "    \"cgroup_controllers\": \"" << json_escape(r.cgroup_controllers) << "\",\n"
+              << "    \"cgroup_kill_available\": " << (r.cgroup_kill_available ? "true" : "false") << ",\n"
+              << "    \"cgroup_kill_used\": " << (r.cgroup_kill_used ? "true" : "false") << ",\n"
+              << "    \"cgroup_cleaned_up\": " << (r.cgroup_cleaned_up ? "true" : "false") << ",\n"
+              << "    \"cgroup_unavailable_reason\": \"" << json_escape(r.cgroup_unavailable_reason) << "\",\n"
+              << "    \"limits\": {\n"
+              << "      \"cgroup_cpu_max\": \"" << safebox::limit_state_name(r.cgroup_cpu_max) << "\",\n"
+              << "      \"cgroup_memory_max\": \"" << safebox::limit_state_name(r.cgroup_memory_max) << "\",\n"
+              << "      \"cgroup_memory_swap_max\": \"" << safebox::limit_state_name(r.cgroup_memory_swap_max) << "\",\n"
+              << "      \"cgroup_pids_max\": \"" << safebox::limit_state_name(r.cgroup_pids_max) << "\",\n"
+              << "      \"rlimit_cpu\": \"" << safebox::limit_state_name(r.rlimit_cpu) << "\",\n"
+              << "      \"rlimit_as\": \"" << safebox::limit_state_name(r.rlimit_as) << "\",\n"
+              << "      \"rlimit_nofile\": \"" << safebox::limit_state_name(r.rlimit_nofile) << "\",\n"
+              << "      \"rlimit_fsize\": \"" << safebox::limit_state_name(r.rlimit_fsize) << "\",\n"
+              << "      \"rlimit_core\": \"" << safebox::limit_state_name(r.rlimit_core) << "\",\n"
+              << "      \"rlimit_nproc\": \"" << safebox::limit_state_name(r.rlimit_nproc) << "\"\n"
+              << "    },\n"
+              << "    \"telemetry\": {\n"
+              << "      \"oom_killed\": " << (r.oom_killed ? "true" : "false") << ",\n"
+              << "      \"pids_max_hit\": " << (r.pids_max_hit ? "true" : "false") << ",\n"
+              << "      \"memory_peak_bytes\": " << r.memory_peak_bytes << ",\n"
+              << "      \"pids_peak\": " << r.pids_peak << ",\n"
+              << "      \"cpu_usage_usec\": " << r.cpu_usage_usec << "\n"
+              << "    },\n"
+              << "    \"warnings\": [";
+    for (std::size_t i = 0; i < r.warnings.size(); ++i) {
+        if (i > 0) std::cout << ", ";
+        std::cout << "\"" << json_escape(r.warnings[i]) << "\"";
+    }
+    std::cout << "]\n"
               << "  }\n"
               << "}\n";
 }
@@ -215,6 +277,106 @@ int main(int argc, char* argv[]) {
                 std::cerr << "Unknown --seccomp-profile value: " << profile << "\n";
                 return 2;
             }
+        } else if (arg == "--cgroups") {
+            config.resources.enable_cgroups = true;
+        } else if (arg == "--require-cgroups") {
+            config.resources.enable_cgroups = true;
+            config.resources.require_cgroups = true;
+        } else if (arg == "--cgroup-parent" && i + 1 < argc) {
+            config.resources.cgroup_parent = argv[++i];
+            config.resources.enable_cgroups = true;
+        } else if (arg == "--rlimits") {
+            config.resources.enable_rlimits = true;
+        } else if (arg == "--require-rlimits") {
+            config.resources.enable_rlimits = true;
+            config.resources.require_rlimits = true;
+        } else if (arg == "--cpu-seconds" && i + 1 < argc) {
+            std::uint64_t val = 0;
+            if (!parse_u64(argv[++i], val)) {
+                std::cerr << "Invalid --cpu-seconds value\n";
+                return 2;
+            }
+            config.resources.enable_rlimits = true;
+            config.resources.cpu_seconds = val;
+        } else if (arg == "--cpu-quota-us" && i + 1 < argc) {
+            std::uint64_t val = 0;
+            if (!parse_u64(argv[++i], val)) {
+                std::cerr << "Invalid --cpu-quota-us value\n";
+                return 2;
+            }
+            config.resources.enable_cgroups = true;
+            config.resources.cpu_quota_us = val;
+        } else if (arg == "--cpu-period-us" && i + 1 < argc) {
+            std::uint64_t val = 0;
+            if (!parse_u64(argv[++i], val)) {
+                std::cerr << "Invalid --cpu-period-us value\n";
+                return 2;
+            }
+            config.resources.cpu_period_us = val;
+        } else if (arg == "--memory-bytes" && i + 1 < argc) {
+            std::uint64_t val = 0;
+            if (!parse_u64(argv[++i], val)) {
+                std::cerr << "Invalid --memory-bytes value\n";
+                return 2;
+            }
+            config.resources.enable_cgroups = true;
+            config.resources.memory_bytes = val;
+        } else if (arg == "--memory-swap-bytes" && i + 1 < argc) {
+            std::uint64_t val = 0;
+            if (!parse_u64(argv[++i], val)) {
+                std::cerr << "Invalid --memory-swap-bytes value\n";
+                return 2;
+            }
+            config.resources.enable_cgroups = true;
+            config.resources.memory_swap_bytes = val;
+        } else if (arg == "--address-space-bytes" && i + 1 < argc) {
+            std::uint64_t val = 0;
+            if (!parse_u64(argv[++i], val)) {
+                std::cerr << "Invalid --address-space-bytes value\n";
+                return 2;
+            }
+            config.resources.enable_rlimits = true;
+            config.resources.address_space_bytes = val;
+        } else if (arg == "--max-pids" && i + 1 < argc) {
+            std::uint64_t val = 0;
+            if (!parse_u64(argv[++i], val)) {
+                std::cerr << "Invalid --max-pids value\n";
+                return 2;
+            }
+            config.resources.enable_cgroups = true;
+            config.resources.max_pids = val;
+        } else if (arg == "--rlimit-nproc" && i + 1 < argc) {
+            std::uint64_t val = 0;
+            if (!parse_u64(argv[++i], val)) {
+                std::cerr << "Invalid --rlimit-nproc value\n";
+                return 2;
+            }
+            config.resources.enable_rlimits = true;
+            config.resources.rlimit_nproc = val;
+        } else if (arg == "--max-open-files" && i + 1 < argc) {
+            std::uint64_t val = 0;
+            if (!parse_u64(argv[++i], val)) {
+                std::cerr << "Invalid --max-open-files value\n";
+                return 2;
+            }
+            config.resources.enable_rlimits = true;
+            config.resources.max_open_files = val;
+        } else if (arg == "--max-file-size-bytes" && i + 1 < argc) {
+            std::uint64_t val = 0;
+            if (!parse_u64(argv[++i], val)) {
+                std::cerr << "Invalid --max-file-size-bytes value\n";
+                return 2;
+            }
+            config.resources.enable_rlimits = true;
+            config.resources.max_file_size_bytes = val;
+        } else if (arg == "--max-core-bytes" && i + 1 < argc) {
+            std::uint64_t val = 0;
+            if (!parse_u64(argv[++i], val)) {
+                std::cerr << "Invalid --max-core-bytes value\n";
+                return 2;
+            }
+            config.resources.enable_rlimits = true;
+            config.resources.max_core_bytes = val;
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             return 0;
@@ -236,7 +398,8 @@ int main(int argc, char* argv[]) {
     }
 
     if (config.enable_user_ns || config.enable_mount_ns || config.enable_pid_ns ||
-        config.enable_net_ns || config.landlock.enabled || config.seccomp.enabled()) {
+        config.enable_net_ns || config.landlock.enabled || config.seccomp.enabled() ||
+        config.resources.enable_cgroups || config.resources.enable_rlimits) {
         std::string requested;
         auto append = [&](std::string_view name) {
             if (!requested.empty()) {
@@ -250,12 +413,14 @@ int main(int argc, char* argv[]) {
         if (config.enable_net_ns) append("net_ns");
         if (config.landlock.enabled) append("landlock");
         if (config.seccomp.enabled()) append("seccomp");
+        if (config.resources.enable_cgroups) append("cgroups");
+        if (config.resources.enable_rlimits) append("rlimits");
         std::cerr << "[safebox-run] Isolation requested: " << requested;
         if ((config.enable_mount_ns || config.enable_pid_ns || config.enable_net_ns) &&
             !config.enable_user_ns) {
             std::cerr << " (will fail closed without --user-ns).\n";
         } else {
-            std::cerr << " (note: cgroups resource limits and constructed rootfs are not implemented yet).\n";
+            std::cerr << " (note: constructed rootfs is not implemented yet).\n";
         }
     } else {
         std::cerr << "[safebox-run] WARNING: isolation is NOT enabled for this run.\n";

@@ -32,16 +32,64 @@ runtime.
 | Mount namespace (`CLONE_NEWNS`) | Verified in SafeBox runtime | Implemented with recursive `MS_REC \| MS_PRIVATE` propagation and optional bounded `tmpfs` mount; verified on the RHEL 9 host. Does not hide host files by itself. |
 | PID namespace (`CLONE_NEWPID`) | Verified in SafeBox runtime | Candidate runs as PID 1 inside the namespace (`getppid() == 0`), supervised from outside by ancestor PID; verified on the RHEL 9 host. `/proc` is not remounted yet. |
 | Network namespace (`CLONE_NEWNET`) | Verified in SafeBox runtime | Verified on the RHEL 9 host via `tests/integration/test_net_ns.py`: distinct `/proc/self/ns/net` `(st_dev, st_ino)`, only `lo` present in `/proc/net/dev`, no host IPv4/IPv6 routes, loopback left **DOWN** (`IFF_LOOPBACK` only, flags `0x8`, `IFF_UP` unset), and TCP `connect()` to both `192.0.2.1:80` and `127.0.0.1:1` fails with `ENETUNREACH`. No veth/NAT/bridge/DNS or controlled network access is implemented. |
-| Landlock ABI version | Verified at runtime | `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` returns ABI **6** (`errno = 0`). Optional ABI rights must still be queried/masked against the runtime-returned ABI version. SafeBox Landlock rules are not yet implemented. |
+| Landlock ABI version & rules | Verified in SafeBox runtime | `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` returns ABI **6** (`errno = 0`). Implemented ABI-aware ruleset creation/sizing and explicit `--landlock-ro`/`--landlock-rw`/`--landlock-rx`/`--landlock-rwx` policy (no implicit grant of `/`, `$HOME`, or controller dir). Verified on the RHEL 9 host via `tests/integration/test_landlock.py` (including symlink escape denial, controller write denial, ABI mismatch fail-closed, and combined execution with all four namespaces). Landlock `handled_access_net` (ABI ≥ 4) and `scoped` (ABI ≥ 6) are currently left unset (`0`). |
+| `seccomp` / `seccomp-bpf` | Verified in SafeBox runtime | Implemented as a classic BPF default-deny x86_64 allowlist (no `libseccomp` dependency) using `prctl(PR_SET_NO_NEW_PRIVS, 1)` + `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER)`. Enforces `AUDIT_ARCH_X86_64` and rejects the x32 ABI bit (`0x40000000`) with `SECCOMP_RET_KILL_PROCESS`, blocks `clone3` (`ENOSYS` fallback to `clone`), rejects `CLONE_NEW*` flags in `clone(2)`, restricts `prctl(2)` to safe metadata ops (blocking `PR_SET_SECCOMP`), and denies all unlisted syscalls with `EPERM`. Verified on the RHEL 9 host via `tests/integration/test_seccomp.py` (both standalone and combined with Landlock and all four namespaces). Note: inside the development tool shell, an outer `SECCOMP_MODE_FILTER` already exists (`PR_GET_SECCOMP == 2`), blocking nested `clone(CLONE_NEW*)` with `ENOSYS`. |
 
 ### Enabled in Kernel Config or Present Only (Not Yet Exercised by SafeBox)
 
 | Feature | Status | Details |
 | --- | --- | --- |
-| `seccomp` / `seccomp-bpf` | Kernel config enabled only | Confirmed enabled in host kernel configuration; SafeBox BPF filter is not yet implemented or tested. Inside the development tool shell, `PR_GET_SECCOMP` reports mode `2` (`SECCOMP_MODE_FILTER`), which also explains why nested `unshare(2)` returns `ENOSYS` inside that shell. |
-| cgroups v2 | Mounted (`cgroup2fs`) | Filesystem is present at `/sys/fs/cgroup`, but SafeBox does not yet enforce cgroup limits. |
-| systemd user slice delegation | `Delegate=no` | Currently prevents unprivileged processes from creating delegated cgroup v2 subtrees under the user slice. Do **not** alter host systemd policy silently; document and approve any change explicitly if resource limits are added later. |
+| `cpu` cgroup v2 controller | Present at root only | Not delegated to `user@1000.service` (`DelegateControllers=memory pids`). SafeBox reports `cgroup_cpu_max` as `unsupported` and fails closed under `--require-cgroups`. |
 | Kernel config file (`/boot/config-*`) | Not readable in restricted shell | Host verification previously confirmed `seccomp` and `seccomp-bpf` in kernel config. |
+
+## Resource Enforcement Status (cgroups v2 + rlimits)
+
+Actual host probe (`systemctl show` and `/sys/fs/cgroup`):
+
+- **cgroups v2:** Mounted (`cgroup2fs`) at `/sys/fs/cgroup`.
+- **`user-1000.slice`:** `Delegate=no`, `DelegateControllers=` (empty).
+- **`user@1000.service`:** **`Delegate=yes`, `DelegateControllers=memory pids`**.
+- **Auto-discovered delegated parent:** `/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice` (writable by `shashaank`, `cgroup.subtree_control = memory pids`, `cgroup.kill` available).
+- **Note on systemd single-writer rule:** SafeBox does not alter host systemd configuration. Writing directly under `app.slice` works rootlessly on this host, though for strict systemd compliance in production you can pass `--cgroup-parent` pointing at a dedicated `Delegate=yes` scope (e.g., created with `systemd-run --user -p Delegate=yes`).
+
+| Limit | Mechanism | Scope | Notes / Limitations |
+| --- | --- | --- | --- |
+| `memory_bytes` / `memory_swap_bytes` | cgroup v2 `memory.max`, `memory.swap.max`, `memory.oom.group=1` | Aggregate workload | Swap defaults to `0` when `memory_bytes` is set so swap cannot bypass `memory.max`. |
+| `max_pids` | cgroup v2 `pids.max` | Aggregate workload | Preferred over `RLIMIT_NPROC`. |
+| `cpu_quota_us` / `cpu_period_us` | cgroup v2 `cpu.max` | Aggregate workload | **Unsupported** rootlessly on this host (`cpu` controller not delegated). Fails closed with `--require-cgroups`. |
+| `cpu_seconds` | `RLIMIT_CPU` | Per-process | Measures **CPU time**, not wall-clock time. Soft == hard so candidate cannot raise it. |
+| `address_space_bytes` | `RLIMIT_AS` | Per-process | Limits **virtual address space**, not resident memory (RSS); not equivalent to `memory.max`. |
+| `rlimit_nproc` | `RLIMIT_NPROC` | Per real UID | Counts **all** processes of the same host UID across the system; not equivalent to `pids.max`. |
+| `max_open_files` | `RLIMIT_NOFILE` | Per-process | Applied after Landlock setup and before seccomp/`execve`. |
+| `max_file_size_bytes` | `RLIMIT_FSIZE` | Per-process | Triggers `SIGXFSZ` (or `EFBIG` if ignored). |
+| `max_core_bytes` | `RLIMIT_CORE` | Per-process | `0` disables core dumps. |
+| Wall-clock timeout | Parent `steady_clock` + `poll(2)` | Entire workload | Terminates via `cgroup.kill` (when active) + `kill(-pid, SIGKILL)`. |
+
+When cgroup delegation is unavailable (for example, inside a read-only container/tool shell), SafeBox reports `cgroup_delegated=false` and marks requested cgroup limits `unavailable`. Under `--cgroups`, execution proceeds with any applied rlimits and warnings; under `--require-cgroups`, SafeBox fails closed without executing candidate code.
+
+## Security Setup Ordering
+
+Inside the child process (`child_entry`), isolation is applied in strict order before `execve(2)`:
+
+1. `setpgid(0, 0)` and close unused pipe descriptors (`O_CLOEXEC` also set on all internal pipes).
+2. User namespace handshake (`'R'` → parent writes `uid_map`, `setgroups=deny`, `gid_map` → `'G'` → child verifies `getuid`/`geteuid`/`getgid`/`getegid` → `'U'`).
+3. Mount namespace setup (`MS_REC | MS_PRIVATE`, optional bounded `tmpfs` → `'M'`).
+4. PID namespace check (`getpid() == 1` → `'P'`).
+5. Network namespace check (`/proc/self/ns/net` `(st_dev, st_ino)` differs from parent → `'N'`).
+6. Redirect `stdin` to `/dev/null`; `dup2` `stdout`/`stderr`; `chdir` if configured.
+7. Landlock (`prctl(PR_SET_NO_NEW_PRIVS, 1)` → create ruleset → add `O_PATH` rules → `landlock_restrict_self(2)` → `'L'`).
+8. Seccomp-BPF (`prctl(PR_SET_NO_NEW_PRIVS, 1)` → `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER)` → `'S'`).
+9. Final confirmation (`'C'`), close `ready_write`, and call `execve(2)`.
+
+Enforcement is opt-in per flag, and whenever a flag is enabled it is **required and fail-closed**: failure prevents `execve(2)` and reports accurate partial status for earlier layers.
+
+## Limitations & Remaining Attack Surfaces
+
+- **Shared host kernel:** SafeBox is not VM-level isolation; kernel vulnerabilities remain in scope.
+- **No resource limits yet:** cgroups v2 CPU/memory/PID limits are not implemented.
+- **No constructed rootfs / remounted `/proc` or `/sys`:** Metadata syscalls not covered by Landlock (such as `stat(2)`, `access(2)`, `chdir(2)`) and directory enumeration of host `/proc` or `/sys` remain visible.
+- **Permissive baseline seccomp syscalls:** The default allowlist permits `socket`/`connect`/`bind`/`listen`, `memfd_create`, `ioctl`, and `clone`/`fork`/`execve` (without `CLONE_NEW*`) to support general Python/pytest workloads. Tighter per-profile filters can be added later.
+- **Landlock `net`/`scope` unused:** `handled_access_net` and `scoped` are left `0` (network isolation relies on `CLONE_NEWNET`).
 
 ## Important Operational Notes
 

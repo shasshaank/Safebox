@@ -1,6 +1,7 @@
 #pragma once
 
 #include "safebox/landlock.hpp"
+#include "safebox/resources.hpp"
 #include "safebox/seccomp.hpp"
 
 #include <sys/types.h>
@@ -20,6 +21,8 @@ struct IsolationStatus {
     bool net_ns{false};
     bool landlock{false};
     bool seccomp{false};
+    bool cgroups{false};
+    bool rlimits{false};
 };
 
 struct LaunchConfig {
@@ -77,6 +80,9 @@ struct LaunchConfig {
     // Optional seccomp-BPF syscall filter applied immediately before final
     // setup confirmation and execve(2). Fails closed if installation fails.
     SeccompPolicy seccomp;
+    // Optional resource enforcement policy (cgroups v2 aggregate limits and/or
+    // per-process POSIX rlimits). Wall-clock timeout remains controlled by `timeout`.
+    ResourcePolicy resources;
 };
 
 struct LaunchResult {
@@ -95,6 +101,8 @@ struct LaunchResult {
     std::chrono::milliseconds elapsed{0};
     // Restrictions verified as established before candidate execve(2).
     IsolationStatus isolation;
+    // Detailed resource-enforcement probe, per-limit status, and telemetry.
+    ResourceEnforcementStatus resources;
     // Non-empty when the launcher itself failed (invalid config, fork/clone/pipe/mapping/exec error).
     std::string error_message;
 
