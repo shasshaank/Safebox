@@ -1,5 +1,8 @@
 #pragma once
 
+#include "safebox/landlock.hpp"
+#include "safebox/seccomp.hpp"
+
 #include <sys/types.h>
 
 #include <chrono>
@@ -67,10 +70,19 @@ struct LaunchConfig {
     // veth pairs, bridges, NAT, or DNS are configured, and loopback is left in
     // its kernel default state (DOWN). Requires enable_user_ns=true.
     bool enable_net_ns{false};
+    // Optional Landlock filesystem policy applied in the child after namespace
+    // setup, stdio redirection, and chdir(2), before seccomp and execve(2).
+    // Fails closed if Landlock is unavailable or any rule fails.
+    LandlockPolicy landlock;
+    // Optional seccomp-BPF syscall filter applied immediately before final
+    // setup confirmation and execve(2). Fails closed if installation fails.
+    SeccompPolicy seccomp;
 };
 
 struct LaunchResult {
     pid_t child_pid{-1};
+    // Runtime-detected Landlock ABI version when Landlock was requested (0 otherwise).
+    int landlock_abi{0};
     std::string stdout_data;
     std::string stderr_data;
     bool stdout_truncated{false};

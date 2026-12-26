@@ -32,6 +32,8 @@ constexpr char kByteUserNsConfirmed = 'U';
 constexpr char kByteMountNsConfirmed = 'M';
 constexpr char kBytePidNsConfirmed = 'P';
 constexpr char kByteNetNsConfirmed = 'N';
+constexpr char kByteLandlockConfirmed = 'L';
+constexpr char kByteSeccompConfirmed = 'S';
 constexpr char kByteConfirmed = 'C';
 
 std::string format_errno(const std::string& context, int err) {
@@ -222,6 +224,13 @@ struct ChildContext {
     bool use_mount_ns{false};
     bool use_pid_ns{false};
     bool use_net_ns{false};
+    bool use_landlock{false};
+    bool use_seccomp{false};
+    bool use_sync_pipe{false};
+    const LandlockRuleRaw* landlock_rules{nullptr};
+    std::size_t landlock_rule_count{0};
+    int landlock_min_abi{1};
+    SeccompProfile seccomp_profile{SeccompProfile::Disabled};
     dev_t parent_net_dev{0};
     ino_t parent_net_ino{0};
     const char* mount_tmpfs_target{nullptr};
@@ -244,13 +253,13 @@ int child_entry(void* raw_ctx) noexcept {
     if (ctx->stdout_read >= 0) ::close(ctx->stdout_read);
     if (ctx->stderr_read >= 0) ::close(ctx->stderr_read);
     if (ctx->err_read >= 0) ::close(ctx->err_read);
+    if (ctx->use_sync_pipe && ctx->ready_read >= 0) ::close(ctx->ready_read);
 
     if (ctx->use_user_ns) {
-        if (ctx->ready_read >= 0) ::close(ctx->ready_read);
         if (ctx->go_write >= 0) ::close(ctx->go_write);
 
-        // Phase 1: signal parent that the child is alive inside CLONE_NEWUSER
-        // (and CLONE_NEWNS if requested), paused before any candidate execution.
+        // Phase 1: signal parent that the child is alive inside requested
+        // namespaces, paused before any candidate execution.
         int write_err = 0;
         if (!write_all_exact(ctx->ready_write, &kByteReady, 1, write_err)) {
             write_child_error_and_exit(ctx->err_write, write_err);
@@ -274,9 +283,10 @@ int child_entry(void* raw_ctx) noexcept {
             write_child_error_and_exit(ctx->err_write, EPERM);
         }
 
-        if (ctx->use_mount_ns || ctx->use_pid_ns || ctx->use_net_ns) {
+        if (ctx->use_mount_ns || ctx->use_pid_ns || ctx->use_net_ns ||
+            ctx->use_landlock || ctx->use_seccomp) {
             // Confirm user namespace setup succeeded before attempting subsequent
-            // namespace setup, so partial failures report each layer accurately.
+            // isolation layers, so partial failures report each layer accurately.
             if (!write_all_exact(ctx->ready_write, &kByteUserNsConfirmed, 1, write_err)) {
                 write_child_error_and_exit(ctx->err_write, write_err);
             }
@@ -362,7 +372,33 @@ int child_entry(void* raw_ctx) noexcept {
         }
     }
 
-    if (ctx->use_user_ns) {
+    if (ctx->use_landlock) {
+        int abi = 0;
+        int ll_err = 0;
+        if (!apply_landlock_policy(ctx->landlock_rules, ctx->landlock_rule_count,
+                                   ctx->landlock_min_abi, abi, ll_err)) {
+            if (ctx->ready_write >= 0) ::close(ctx->ready_write);
+            write_child_error_and_exit(ctx->err_write, ll_err);
+        }
+        int write_err = 0;
+        if (!write_all_exact(ctx->ready_write, &kByteLandlockConfirmed, 1, write_err)) {
+            write_child_error_and_exit(ctx->err_write, write_err);
+        }
+    }
+
+    if (ctx->use_seccomp) {
+        int sc_err = 0;
+        if (!apply_seccomp_policy(ctx->seccomp_profile, sc_err)) {
+            if (ctx->ready_write >= 0) ::close(ctx->ready_write);
+            write_child_error_and_exit(ctx->err_write, sc_err);
+        }
+        int write_err = 0;
+        if (!write_all_exact(ctx->ready_write, &kByteSeccompConfirmed, 1, write_err)) {
+            write_child_error_and_exit(ctx->err_write, write_err);
+        }
+    }
+
+    if (ctx->use_sync_pipe) {
         // Phase 3: confirm all pre-exec setup completed before execve(2).
         int write_err = 0;
         if (!write_all_exact(ctx->ready_write, &kByteConfirmed, 1, write_err)) {
@@ -548,6 +584,29 @@ LaunchResult run_process(const LaunchConfig& config) {
         }
     }
 
+    if (!validate_landlock_policy(config.landlock, result.error_message)) {
+        return result;
+    }
+    if (!validate_seccomp_policy(config.seccomp, result.error_message)) {
+        return result;
+    }
+
+    // Pre-build raw Landlock rule pointers before fork(2)/clone(2) so
+    // child_entry() performs zero heap allocations.
+    std::vector<LandlockRuleRaw> landlock_rules_raw;
+    if (config.landlock.enabled) {
+        int probe_err = 0;
+        const int abi = probe_landlock_abi(probe_err);
+        if (abi > 0) {
+            result.landlock_abi = abi;
+        }
+        landlock_rules_raw.reserve(config.landlock.rules.size());
+        for (const auto& rule : config.landlock.rules) {
+            landlock_rules_raw.push_back(
+                LandlockRuleRaw{rule.path.c_str(), rule.read, rule.write, rule.exec});
+        }
+    }
+
     // Capture invoking UID/GID for rootless user namespace mapping.
     const uid_t host_euid = ::geteuid();
     const gid_t host_egid = ::getegid();
@@ -573,12 +632,19 @@ LaunchResult run_process(const LaunchConfig& config) {
         return result;
     }
 
-    if (config.enable_user_ns) {
-        if (!create_cloexec_pipe(ready_read, ready_write, result.error_message) ||
-            !create_cloexec_pipe(go_read, go_write, result.error_message)) {
+    const bool use_sync_pipe =
+        config.enable_user_ns || config.landlock.enabled || config.seccomp.enabled();
+
+    if (use_sync_pipe) {
+        if (!create_cloexec_pipe(ready_read, ready_write, result.error_message)) {
             return result;
         }
         if (!set_nonblocking(ready_read.get(), result.error_message)) {
+            return result;
+        }
+    }
+    if (config.enable_user_ns) {
+        if (!create_cloexec_pipe(go_read, go_write, result.error_message)) {
             return result;
         }
     }
@@ -615,6 +681,13 @@ LaunchResult run_process(const LaunchConfig& config) {
     ctx.use_mount_ns = config.enable_mount_ns;
     ctx.use_pid_ns = config.enable_pid_ns;
     ctx.use_net_ns = config.enable_net_ns;
+    ctx.use_landlock = config.landlock.enabled;
+    ctx.use_seccomp = config.seccomp.enabled();
+    ctx.use_sync_pipe = use_sync_pipe;
+    ctx.landlock_rules = landlock_rules_raw.empty() ? nullptr : landlock_rules_raw.data();
+    ctx.landlock_rule_count = landlock_rules_raw.size();
+    ctx.landlock_min_abi = config.landlock.min_abi_version;
+    ctx.seccomp_profile = config.seccomp.profile;
     ctx.parent_net_dev = parent_net_dev;
     ctx.parent_net_ino = parent_net_ino;
     ctx.mount_tmpfs_target =
@@ -709,76 +782,176 @@ LaunchResult run_process(const LaunchConfig& config) {
         }
     };
 
-    if (config.enable_user_ns) {
-        // Phase 1: wait for child to report it is alive inside CLONE_NEWUSER.
+    if (use_sync_pipe) {
         char sync_byte = '\0';
         bool eof = false;
         bool timed_out = false;
         std::string sync_err;
-        if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
-                                     sync_err)) {
-            if (timed_out) {
-                result.timed_out = true;
-                result.error_message = "timed out waiting for user namespace child readiness";
-            } else if (eof) {
-                read_child_errno_if_any("child exited before user namespace ready handshake");
-            } else {
-                result.error_message = sync_err;
-            }
-            go_write.reset();
-            result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start);
-            return result;
-        }
-        if (sync_byte != kByteReady) {
-            result.error_message = "unexpected user namespace ready handshake byte";
-            go_write.reset();
-            result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start);
-            return result;
-        }
 
-        // Phase 2: configure UID map, disable setgroups(2), and configure GID map.
-        // Order matters on Linux >= 3.19: unprivileged callers must write "deny"
-        // to /proc/<pid>/setgroups before writing /proc/<pid>/gid_map.
-        const std::string proc_base = "/proc/" + std::to_string(pid);
-        const std::string uid_map =
-            std::to_string(inside_uid) + " " + std::to_string(map_host_uid) + " 1\n";
-        const std::string gid_map =
-            std::to_string(inside_gid) + " " + std::to_string(map_host_gid) + " 1\n";
-
-        if (!write_proc_file(proc_base + "/uid_map", uid_map, result.error_message) ||
-            !write_proc_file(proc_base + "/setgroups", "deny", result.error_message) ||
-            !write_proc_file(proc_base + "/gid_map", gid_map, result.error_message)) {
-            // Closing go_write without sending 'G' ensures the child aborts
-            // immediately if still blocked on read(2); ChildProcessGuard then
-            // kills and reaps it.
-            go_write.reset();
-            result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start);
-            return result;
-        }
-
-        int write_err = 0;
-        if (!write_all_exact(go_write.get(), &kByteGo, 1, write_err)) {
-            result.error_message = format_errno("write(go pipe)", write_err);
-            go_write.reset();
-            result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start);
-            return result;
-        }
-        go_write.reset();
-
-        if (config.enable_mount_ns || config.enable_pid_ns || config.enable_net_ns) {
-            // Confirm user namespace UID/GID verification completed first so a
-            // subsequent namespace failure reports user_ns=true accurately.
+        if (config.enable_user_ns) {
+            // Phase 1: wait for child to report it is alive inside CLONE_NEWUSER.
             if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
                                          sync_err)) {
                 if (timed_out) {
                     result.timed_out = true;
-                    result.error_message = "timed out waiting for user namespace verification";
+                    result.error_message = "timed out waiting for user namespace child readiness";
                 } else if (eof) {
-                    read_child_errno_if_any("user namespace verification failed");
+                    read_child_errno_if_any("child exited before user namespace ready handshake");
+                } else {
+                    result.error_message = sync_err;
+                }
+                go_write.reset();
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+            if (sync_byte != kByteReady) {
+                result.error_message = "unexpected user namespace ready handshake byte";
+                go_write.reset();
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+
+            // Phase 2: configure UID map, disable setgroups(2), and configure GID map.
+            // Order matters on Linux >= 3.19: unprivileged callers must write "deny"
+            // to /proc/<pid>/setgroups before writing /proc/<pid>/gid_map.
+            const std::string proc_base = "/proc/" + std::to_string(pid);
+            const std::string uid_map =
+                std::to_string(inside_uid) + " " + std::to_string(map_host_uid) + " 1\n";
+            const std::string gid_map =
+                std::to_string(inside_gid) + " " + std::to_string(map_host_gid) + " 1\n";
+
+            if (!write_proc_file(proc_base + "/uid_map", uid_map, result.error_message) ||
+                !write_proc_file(proc_base + "/setgroups", "deny", result.error_message) ||
+                !write_proc_file(proc_base + "/gid_map", gid_map, result.error_message)) {
+                // Closing go_write without sending 'G' ensures the child aborts
+                // immediately if still blocked on read(2); ChildProcessGuard then
+                // kills and reaps it.
+                go_write.reset();
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+
+            int write_err = 0;
+            if (!write_all_exact(go_write.get(), &kByteGo, 1, write_err)) {
+                result.error_message = format_errno("write(go pipe)", write_err);
+                go_write.reset();
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+            go_write.reset();
+
+            if (config.enable_mount_ns || config.enable_pid_ns || config.enable_net_ns ||
+                config.landlock.enabled || config.seccomp.enabled()) {
+                // Confirm user namespace UID/GID verification completed first so a
+                // subsequent layer failure reports user_ns=true accurately.
+                if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
+                                             sync_err)) {
+                    if (timed_out) {
+                        result.timed_out = true;
+                        result.error_message = "timed out waiting for user namespace verification";
+                    } else if (eof) {
+                        read_child_errno_if_any("user namespace verification failed");
+                    } else {
+                        result.error_message = sync_err;
+                    }
+                    result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start);
+                    return result;
+                }
+                if (sync_byte != kByteUserNsConfirmed) {
+                    result.error_message = "unexpected user namespace verification byte";
+                    result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start);
+                    return result;
+                }
+                result.isolation.user_ns = true;
+            }
+
+            if (config.enable_mount_ns) {
+                if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
+                                             sync_err)) {
+                    if (timed_out) {
+                        result.timed_out = true;
+                        result.error_message = "timed out waiting for mount namespace setup";
+                    } else if (eof) {
+                        read_child_errno_if_any("mount namespace setup failed");
+                    } else {
+                        result.error_message = sync_err;
+                    }
+                    result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start);
+                    return result;
+                }
+                if (sync_byte != kByteMountNsConfirmed) {
+                    result.error_message = "unexpected mount namespace confirmation byte";
+                    result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start);
+                    return result;
+                }
+                result.isolation.mount_ns = true;
+            }
+
+            if (config.enable_pid_ns) {
+                if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
+                                             sync_err)) {
+                    if (timed_out) {
+                        result.timed_out = true;
+                        result.error_message = "timed out waiting for PID namespace confirmation";
+                    } else if (eof) {
+                        read_child_errno_if_any("PID namespace setup failed");
+                    } else {
+                        result.error_message = sync_err;
+                    }
+                    result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start);
+                    return result;
+                }
+                if (sync_byte != kBytePidNsConfirmed) {
+                    result.error_message = "unexpected PID namespace confirmation byte";
+                    result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start);
+                    return result;
+                }
+                result.isolation.pid_ns = true;
+            }
+
+            if (config.enable_net_ns) {
+                if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
+                                             sync_err)) {
+                    if (timed_out) {
+                        result.timed_out = true;
+                        result.error_message = "timed out waiting for network namespace confirmation";
+                    } else if (eof) {
+                        read_child_errno_if_any("network namespace setup failed");
+                    } else {
+                        result.error_message = sync_err;
+                    }
+                    result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start);
+                    return result;
+                }
+                if (sync_byte != kByteNetNsConfirmed) {
+                    result.error_message = "unexpected network namespace confirmation byte";
+                    result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start);
+                    return result;
+                }
+                result.isolation.net_ns = true;
+            }
+        }
+
+        if (config.landlock.enabled) {
+            if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
+                                         sync_err)) {
+                if (timed_out) {
+                    result.timed_out = true;
+                    result.error_message = "timed out waiting for Landlock setup";
+                } else if (eof) {
+                    read_child_errno_if_any("Landlock setup failed");
                 } else {
                     result.error_message = sync_err;
                 }
@@ -786,24 +959,23 @@ LaunchResult run_process(const LaunchConfig& config) {
                     std::chrono::steady_clock::now() - start);
                 return result;
             }
-            if (sync_byte != kByteUserNsConfirmed) {
-                result.error_message = "unexpected user namespace verification byte";
+            if (sync_byte != kByteLandlockConfirmed) {
+                result.error_message = "unexpected Landlock confirmation byte";
                 result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - start);
                 return result;
             }
-            result.isolation.user_ns = true;
+            result.isolation.landlock = true;
         }
 
-        if (config.enable_mount_ns) {
-            // Wait for MS_REC | MS_PRIVATE (and optional tmpfs mount) confirmation.
+        if (config.seccomp.enabled()) {
             if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
                                          sync_err)) {
                 if (timed_out) {
                     result.timed_out = true;
-                    result.error_message = "timed out waiting for mount namespace setup";
+                    result.error_message = "timed out waiting for seccomp setup";
                 } else if (eof) {
-                    read_child_errno_if_any("mount namespace setup failed");
+                    read_child_errno_if_any("seccomp setup failed");
                 } else {
                     result.error_message = sync_err;
                 }
@@ -811,63 +983,13 @@ LaunchResult run_process(const LaunchConfig& config) {
                     std::chrono::steady_clock::now() - start);
                 return result;
             }
-            if (sync_byte != kByteMountNsConfirmed) {
-                result.error_message = "unexpected mount namespace confirmation byte";
+            if (sync_byte != kByteSeccompConfirmed) {
+                result.error_message = "unexpected seccomp confirmation byte";
                 result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - start);
                 return result;
             }
-            result.isolation.mount_ns = true;
-        }
-
-        if (config.enable_pid_ns) {
-            // Wait for child to confirm getpid() == 1 inside the new PID namespace.
-            if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
-                                         sync_err)) {
-                if (timed_out) {
-                    result.timed_out = true;
-                    result.error_message = "timed out waiting for PID namespace confirmation";
-                } else if (eof) {
-                    read_child_errno_if_any("PID namespace setup failed");
-                } else {
-                    result.error_message = sync_err;
-                }
-                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - start);
-                return result;
-            }
-            if (sync_byte != kBytePidNsConfirmed) {
-                result.error_message = "unexpected PID namespace confirmation byte";
-                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - start);
-                return result;
-            }
-            result.isolation.pid_ns = true;
-        }
-
-        if (config.enable_net_ns) {
-            // Wait for child to confirm /proc/self/ns/net differs from parent.
-            if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
-                                         sync_err)) {
-                if (timed_out) {
-                    result.timed_out = true;
-                    result.error_message = "timed out waiting for network namespace confirmation";
-                } else if (eof) {
-                    read_child_errno_if_any("network namespace setup failed");
-                } else {
-                    result.error_message = sync_err;
-                }
-                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - start);
-                return result;
-            }
-            if (sync_byte != kByteNetNsConfirmed) {
-                result.error_message = "unexpected network namespace confirmation byte";
-                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - start);
-                return result;
-            }
-            result.isolation.net_ns = true;
+            result.isolation.seccomp = true;
         }
 
         // Phase 3: wait for final pre-exec child setup confirmation.
@@ -875,9 +997,13 @@ LaunchResult run_process(const LaunchConfig& config) {
                                      sync_err)) {
             if (timed_out) {
                 result.timed_out = true;
-                result.error_message = "timed out waiting for user namespace setup confirmation";
+                result.error_message = config.enable_user_ns
+                    ? "timed out waiting for user namespace setup confirmation"
+                    : "timed out waiting for child setup confirmation";
             } else if (eof) {
-                read_child_errno_if_any("child setup failed inside user namespace");
+                read_child_errno_if_any(config.enable_user_ns
+                    ? "child setup failed inside user namespace"
+                    : "child setup failed");
             } else {
                 result.error_message = sync_err;
             }
@@ -886,14 +1012,16 @@ LaunchResult run_process(const LaunchConfig& config) {
             return result;
         }
         if (sync_byte != kByteConfirmed) {
-            result.error_message = "unexpected user namespace confirmation byte";
+            result.error_message = "unexpected child setup confirmation byte";
             result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - start);
             return result;
         }
 
         ready_read.reset();
-        result.isolation.user_ns = true;
+        if (config.enable_user_ns) {
+            result.isolation.user_ns = true;
+        }
     }
 
     bool stdout_closed = false;

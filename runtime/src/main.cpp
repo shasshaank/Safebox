@@ -41,6 +41,10 @@ void print_usage(const char* prog) {
               << " [--user-ns-uid N] [--user-ns-gid N]"
               << " [--user-ns-host-uid N] [--user-ns-host-gid N]"
               << " [--mount-ns] [--mount-tmpfs DIR] [--pid-ns] [--net-ns]"
+              << " [--landlock] [--landlock-ro PATH] [--landlock-rw PATH]"
+              << " [--landlock-rx PATH] [--landlock-rwx PATH]"
+              << " [--landlock-min-abi N]"
+              << " [--seccomp] [--seccomp-profile default|disabled]"
               << " -- <executable> [args...]\n";
 }
 
@@ -80,6 +84,7 @@ void print_result_json(const safebox::LaunchResult& res) {
               << "  \"ok\": " << (res.ok() ? "true" : "false") << ",\n"
               << "  \"error\": \"" << json_escape(res.error_message) << "\",\n"
               << "  \"child_pid\": " << res.child_pid << ",\n"
+              << "  \"landlock_abi\": " << res.landlock_abi << ",\n"
               << "  \"exited\": " << (res.exited ? "true" : "false") << ",\n"
               << "  \"exit_code\": " << res.exit_code << ",\n"
               << "  \"signaled\": " << (res.signaled ? "true" : "false") << ",\n"
@@ -176,6 +181,40 @@ int main(int argc, char* argv[]) {
             config.enable_pid_ns = true;
         } else if (arg == "--net-ns") {
             config.enable_net_ns = true;
+        } else if (arg == "--landlock") {
+            config.landlock.enabled = true;
+        } else if (arg == "--landlock-ro" && i + 1 < argc) {
+            config.landlock.enabled = true;
+            config.landlock.rules.push_back({argv[++i], true, false, false});
+        } else if (arg == "--landlock-rw" && i + 1 < argc) {
+            config.landlock.enabled = true;
+            config.landlock.rules.push_back({argv[++i], true, true, false});
+        } else if (arg == "--landlock-rx" && i + 1 < argc) {
+            config.landlock.enabled = true;
+            config.landlock.rules.push_back({argv[++i], true, false, true});
+        } else if (arg == "--landlock-rwx" && i + 1 < argc) {
+            config.landlock.enabled = true;
+            config.landlock.rules.push_back({argv[++i], true, true, true});
+        } else if (arg == "--landlock-min-abi" && i + 1 < argc) {
+            std::size_t abi = 0;
+            if (!parse_positive_int(argv[++i], abi)) {
+                std::cerr << "Invalid --landlock-min-abi value\n";
+                return 2;
+            }
+            config.landlock.enabled = true;
+            config.landlock.min_abi_version = static_cast<int>(abi);
+        } else if (arg == "--seccomp") {
+            config.seccomp.profile = safebox::SeccompProfile::Default;
+        } else if (arg == "--seccomp-profile" && i + 1 < argc) {
+            std::string_view profile = argv[++i];
+            if (profile == "default") {
+                config.seccomp.profile = safebox::SeccompProfile::Default;
+            } else if (profile == "disabled") {
+                config.seccomp.profile = safebox::SeccompProfile::Disabled;
+            } else {
+                std::cerr << "Unknown --seccomp-profile value: " << profile << "\n";
+                return 2;
+            }
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             return 0;
@@ -197,7 +236,7 @@ int main(int argc, char* argv[]) {
     }
 
     if (config.enable_user_ns || config.enable_mount_ns || config.enable_pid_ns ||
-        config.enable_net_ns) {
+        config.enable_net_ns || config.landlock.enabled || config.seccomp.enabled()) {
         std::string requested;
         auto append = [&](std::string_view name) {
             if (!requested.empty()) {
@@ -209,12 +248,14 @@ int main(int argc, char* argv[]) {
         if (config.enable_mount_ns) append("mount_ns");
         if (config.enable_pid_ns) append("pid_ns");
         if (config.enable_net_ns) append("net_ns");
+        if (config.landlock.enabled) append("landlock");
+        if (config.seccomp.enabled()) append("seccomp");
         std::cerr << "[safebox-run] Isolation requested: " << requested;
         if ((config.enable_mount_ns || config.enable_pid_ns || config.enable_net_ns) &&
             !config.enable_user_ns) {
             std::cerr << " (will fail closed without --user-ns).\n";
         } else {
-            std::cerr << " (note: host filesystem and /proc are not isolated; Landlock/seccomp not enabled yet).\n";
+            std::cerr << " (note: cgroups resource limits and constructed rootfs are not implemented yet).\n";
         }
     } else {
         std::cerr << "[safebox-run] WARNING: isolation is NOT enabled for this run.\n";
