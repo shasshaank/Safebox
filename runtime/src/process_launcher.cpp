@@ -32,6 +32,7 @@ constexpr char kByteUserNsConfirmed = 'U';
 constexpr char kByteMountNsConfirmed = 'M';
 constexpr char kBytePidNsConfirmed = 'P';
 constexpr char kByteNetNsConfirmed = 'N';
+constexpr char kByteRootfsConfirmed = 'F';
 constexpr char kByteLandlockConfirmed = 'L';
 constexpr char kByteRlimitsConfirmed = 'r';
 constexpr char kByteSeccompConfirmed = 'S';
@@ -225,11 +226,13 @@ struct ChildContext {
     bool use_mount_ns{false};
     bool use_pid_ns{false};
     bool use_net_ns{false};
+    bool use_rootfs{false};
     bool use_landlock{false};
     bool use_rlimits{false};
     bool use_seccomp{false};
     bool use_sync_pipe{false};
     bool use_go_pipe{false};
+    RootfsSpecRaw rootfs;
     const LandlockRuleRaw* landlock_rules{nullptr};
     std::size_t landlock_rule_count{0};
     int landlock_min_abi{1};
@@ -292,7 +295,7 @@ int child_entry(void* raw_ctx) noexcept {
         }
 
         if (ctx->use_mount_ns || ctx->use_pid_ns || ctx->use_net_ns ||
-            ctx->use_landlock || ctx->use_rlimits || ctx->use_seccomp) {
+            ctx->use_rootfs || ctx->use_landlock || ctx->use_rlimits || ctx->use_seccomp) {
             // Confirm user namespace setup succeeded before attempting subsequent
             // isolation layers, so partial failures report each layer accurately.
             if (!write_all_exact(ctx->ready_write, &kByteUserNsConfirmed, 1, write_err)) {
@@ -355,10 +358,36 @@ int child_entry(void* raw_ctx) noexcept {
         }
     }
 
+    // If rootfs omits minimal /dev, capture /dev/null before pivot_root(2).
+    int pre_pivot_devnull = -1;
+    if (ctx->use_rootfs && !ctx->rootfs.mount_dev) {
+        pre_pivot_devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (pre_pivot_devnull < 0) {
+            write_child_error_and_exit(ctx->err_write, errno);
+        }
+    }
+
+    if (ctx->use_rootfs) {
+        int rf_err = 0;
+        if (!apply_rootfs(ctx->rootfs, rf_err)) {
+            if (pre_pivot_devnull >= 0) ::close(pre_pivot_devnull);
+            if (ctx->ready_write >= 0) ::close(ctx->ready_write);
+            write_child_error_and_exit(ctx->err_write, rf_err);
+        }
+        int write_err = 0;
+        if (!write_all_exact(ctx->ready_write, &kByteRootfsConfirmed, 1, write_err)) {
+            if (pre_pivot_devnull >= 0) ::close(pre_pivot_devnull);
+            write_child_error_and_exit(ctx->err_write, write_err);
+        }
+    }
+
     // Redirect stdin to /dev/null so the child cannot read controller input.
-    int devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    int devnull = pre_pivot_devnull;
     if (devnull < 0) {
-        write_child_error_and_exit(ctx->err_write, errno);
+        devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (devnull < 0) {
+            write_child_error_and_exit(ctx->err_write, errno);
+        }
     }
     if (::dup2(devnull, STDIN_FILENO) < 0) {
         int err = errno;
@@ -606,7 +635,12 @@ LaunchResult run_process(const LaunchConfig& config) {
         }
     }
 
-    if (!validate_landlock_policy(config.landlock, result.error_message)) {
+    if (!validate_rootfs_policy(config.rootfs, config.enable_user_ns, config.enable_mount_ns,
+                                config.enable_pid_ns, result.error_message)) {
+        return result;
+    }
+    if (!validate_landlock_policy(config.landlock, result.error_message,
+                                  /*check_host_exists=*/!config.rootfs.enabled)) {
         return result;
     }
     if (!validate_seccomp_policy(config.seccomp, result.error_message)) {
@@ -614,6 +648,27 @@ LaunchResult run_process(const LaunchConfig& config) {
     }
     if (!validate_resource_policy(config.resources, result.error_message)) {
         return result;
+    }
+
+    // Declared before ChildProcessGuard so reverse destruction kills/reaps the
+    // child before removing staging/cgroup directories.
+    RootfsStagingDir staging;
+    std::vector<RootfsBindMountRaw> rootfs_mounts_raw;
+    std::vector<RootfsSymlinkRaw> rootfs_symlinks_raw;
+    if (config.rootfs.enabled) {
+        if (!staging.create(config.rootfs.staging_parent, result.error_message)) {
+            return result;
+        }
+        result.rootfs_staging_dir = staging.path();
+        rootfs_mounts_raw.reserve(config.rootfs.mounts.size());
+        for (const auto& m : config.rootfs.mounts) {
+            rootfs_mounts_raw.push_back(RootfsBindMountRaw{
+                m.source.c_str(), m.destination.c_str(), m.writable, m.allow_exec, m.recursive});
+        }
+        rootfs_symlinks_raw.reserve(config.rootfs.symlinks.size());
+        for (const auto& s : config.rootfs.symlinks) {
+            rootfs_symlinks_raw.push_back(RootfsSymlinkRaw{s.link_path.c_str(), s.target.c_str()});
+        }
     }
 
     const bool want_cgroups =
@@ -757,11 +812,25 @@ LaunchResult run_process(const LaunchConfig& config) {
     ctx.use_mount_ns = config.enable_mount_ns;
     ctx.use_pid_ns = config.enable_pid_ns;
     ctx.use_net_ns = config.enable_net_ns;
+    ctx.use_rootfs = config.rootfs.enabled;
     ctx.use_landlock = config.landlock.enabled;
     ctx.use_rlimits = use_rlimits;
     ctx.use_seccomp = config.seccomp.enabled();
     ctx.use_sync_pipe = use_sync_pipe;
     ctx.use_go_pipe = use_go_pipe;
+    if (config.rootfs.enabled) {
+        ctx.rootfs.staging_dir = staging.path().c_str();
+        ctx.rootfs.root_size_mb = config.rootfs.root_size_mb;
+        ctx.rootfs.tmp_size_mb = config.rootfs.tmp_size_mb;
+        ctx.rootfs.mount_tmp = config.rootfs.mount_tmp;
+        ctx.rootfs.mount_proc = config.rootfs.mount_proc;
+        ctx.rootfs.mount_dev = config.rootfs.mount_dev;
+        ctx.rootfs.mount_run = config.rootfs.mount_run;
+        ctx.rootfs.mounts = rootfs_mounts_raw.empty() ? nullptr : rootfs_mounts_raw.data();
+        ctx.rootfs.mount_count = rootfs_mounts_raw.size();
+        ctx.rootfs.symlinks = rootfs_symlinks_raw.empty() ? nullptr : rootfs_symlinks_raw.data();
+        ctx.rootfs.symlink_count = rootfs_symlinks_raw.size();
+    }
     ctx.landlock_rules = landlock_rules_raw.empty() ? nullptr : landlock_rules_raw.data();
     ctx.landlock_rule_count = landlock_rules_raw.size();
     ctx.landlock_min_abi = config.landlock.min_abi_version;
@@ -945,7 +1014,8 @@ LaunchResult run_process(const LaunchConfig& config) {
 
         if (config.enable_user_ns) {
             if (config.enable_mount_ns || config.enable_pid_ns || config.enable_net_ns ||
-                config.landlock.enabled || use_rlimits || config.seccomp.enabled()) {
+                config.rootfs.enabled || config.landlock.enabled || use_rlimits ||
+                config.seccomp.enabled()) {
                 // Confirm user namespace UID/GID verification completed first so a
                 // subsequent layer failure reports user_ns=true accurately.
                 if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
@@ -1042,6 +1112,30 @@ LaunchResult run_process(const LaunchConfig& config) {
                 }
                 result.isolation.net_ns = true;
             }
+        }
+
+        if (config.rootfs.enabled) {
+            if (!read_byte_with_deadline(ready_read.get(), deadline, sync_byte, eof, timed_out,
+                                         sync_err)) {
+                if (timed_out) {
+                    result.timed_out = true;
+                    result.error_message = "timed out waiting for rootfs construction";
+                } else if (eof) {
+                    read_child_errno_if_any("rootfs construction failed");
+                } else {
+                    result.error_message = sync_err;
+                }
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+            if (sync_byte != kByteRootfsConfirmed) {
+                result.error_message = "unexpected rootfs confirmation byte";
+                result.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start);
+                return result;
+            }
+            result.isolation.rootfs = true;
         }
 
         if (config.landlock.enabled) {
@@ -1294,6 +1388,9 @@ LaunchResult run_process(const LaunchConfig& config) {
         result.error_message = format_errno("child setup/execve", child_exec_errno);
     }
 
+    if (config.rootfs.enabled) {
+        result.rootfs_staging_cleaned_up = staging.cleanup();
+    }
     if (cgroup_active) {
         cgroup.collect_telemetry_and_cleanup(result.resources);
     }

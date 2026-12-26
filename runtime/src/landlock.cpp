@@ -160,7 +160,9 @@ int probe_landlock_abi(int& errno_out) noexcept {
     return abi;
 }
 
-bool validate_landlock_policy(const LandlockPolicy& policy, std::string& error) {
+bool validate_landlock_policy(const LandlockPolicy& policy,
+                              std::string& error,
+                              bool check_host_exists) {
     if (!policy.enabled) {
         return true;
     }
@@ -177,10 +179,12 @@ bool validate_landlock_policy(const LandlockPolicy& policy, std::string& error) 
             error = "landlock rule must grant at least one permission (read/write/exec): " + rule.path;
             return false;
         }
-        struct stat st{};
-        if (::stat(rule.path.c_str(), &st) != 0) {
-            error = "landlock rule path does not exist or is inaccessible: " + rule.path;
-            return false;
+        if (check_host_exists) {
+            struct stat st{};
+            if (::stat(rule.path.c_str(), &st) != 0) {
+                error = "landlock rule path does not exist or is inaccessible: " + rule.path;
+                return false;
+            }
         }
     }
     return true;

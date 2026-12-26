@@ -34,6 +34,17 @@ std::string json_escape(std::string_view input) {
     return out;
 }
 
+bool parse_pair(const char* s, std::string& left, std::string& right) {
+    std::string_view sv(s);
+    const auto sep = sv.find(':');
+    if (sep == std::string_view::npos || sep == 0 || sep + 1 >= sv.size()) {
+        return false;
+    }
+    left = std::string(sv.substr(0, sep));
+    right = std::string(sv.substr(sep + 1));
+    return true;
+}
+
 void print_usage(const char* prog) {
     std::cerr << "Usage: " << prog
               << " [--timeout-ms N] [--max-output-bytes N] [--cwd DIR]"
@@ -41,6 +52,12 @@ void print_usage(const char* prog) {
               << " [--user-ns-uid N] [--user-ns-gid N]"
               << " [--user-ns-host-uid N] [--user-ns-host-gid N]"
               << " [--mount-ns] [--mount-tmpfs DIR] [--pid-ns] [--net-ns]"
+              << " [--rootfs] [--rootfs-staging-parent DIR]"
+              << " [--rootfs-bind-ro SRC:DST] [--rootfs-bind-rx SRC:DST]"
+              << " [--rootfs-bind-rw SRC:DST] [--rootfs-bind-rwx SRC:DST]"
+              << " [--rootfs-symlink LINK:TARGET]"
+              << " [--rootfs-root-size-mb N] [--rootfs-tmp-size-mb N]"
+              << " [--rootfs-no-tmp] [--rootfs-no-proc] [--rootfs-no-dev] [--rootfs-run]"
               << " [--landlock] [--landlock-ro PATH] [--landlock-rw PATH]"
               << " [--landlock-rx PATH] [--landlock-rwx PATH]"
               << " [--landlock-min-abi N]"
@@ -109,6 +126,8 @@ void print_result_json(const safebox::LaunchResult& res) {
               << "  \"error\": \"" << json_escape(res.error_message) << "\",\n"
               << "  \"child_pid\": " << res.child_pid << ",\n"
               << "  \"landlock_abi\": " << res.landlock_abi << ",\n"
+              << "  \"rootfs_staging_dir\": \"" << json_escape(res.rootfs_staging_dir) << "\",\n"
+              << "  \"rootfs_staging_cleaned_up\": " << (res.rootfs_staging_cleaned_up ? "true" : "false") << ",\n"
               << "  \"exited\": " << (res.exited ? "true" : "false") << ",\n"
               << "  \"exit_code\": " << res.exit_code << ",\n"
               << "  \"signaled\": " << (res.signaled ? "true" : "false") << ",\n"
@@ -124,6 +143,7 @@ void print_result_json(const safebox::LaunchResult& res) {
               << "    \"mount_ns\": " << (res.isolation.mount_ns ? "true" : "false") << ",\n"
               << "    \"pid_ns\": " << (res.isolation.pid_ns ? "true" : "false") << ",\n"
               << "    \"net_ns\": " << (res.isolation.net_ns ? "true" : "false") << ",\n"
+              << "    \"rootfs\": " << (res.isolation.rootfs ? "true" : "false") << ",\n"
               << "    \"landlock\": " << (res.isolation.landlock ? "true" : "false") << ",\n"
               << "    \"seccomp\": " << (res.isolation.seccomp ? "true" : "false") << ",\n"
               << "    \"cgroups\": " << (res.isolation.cgroups ? "true" : "false") << ",\n"
@@ -243,6 +263,55 @@ int main(int argc, char* argv[]) {
             config.enable_pid_ns = true;
         } else if (arg == "--net-ns") {
             config.enable_net_ns = true;
+        } else if (arg == "--rootfs") {
+            config.rootfs.enabled = true;
+        } else if (arg == "--rootfs-staging-parent" && i + 1 < argc) {
+            config.rootfs.enabled = true;
+            config.rootfs.staging_parent = argv[++i];
+        } else if ((arg == "--rootfs-bind-ro" || arg == "--rootfs-bind-rx" ||
+                    arg == "--rootfs-bind-rw" || arg == "--rootfs-bind-rwx") &&
+                   i + 1 < argc) {
+            std::string src, dst;
+            if (!parse_pair(argv[++i], src, dst)) {
+                std::cerr << "Invalid " << arg << " value (expected SRC:DST)\n";
+                return 2;
+            }
+            config.rootfs.enabled = true;
+            const bool writable = (arg == "--rootfs-bind-rw" || arg == "--rootfs-bind-rwx");
+            const bool allow_exec = (arg == "--rootfs-bind-rx" || arg == "--rootfs-bind-rwx");
+            config.rootfs.mounts.push_back({std::move(src), std::move(dst), writable, allow_exec, false});
+        } else if (arg == "--rootfs-symlink" && i + 1 < argc) {
+            std::string link_path, target;
+            if (!parse_pair(argv[++i], link_path, target)) {
+                std::cerr << "Invalid --rootfs-symlink value (expected LINK:TARGET)\n";
+                return 2;
+            }
+            config.rootfs.enabled = true;
+            config.rootfs.symlinks.push_back({std::move(link_path), std::move(target)});
+        } else if (arg == "--rootfs-root-size-mb" && i + 1 < argc) {
+            std::size_t mb = 0;
+            if (!parse_positive_int(argv[++i], mb)) {
+                std::cerr << "Invalid --rootfs-root-size-mb value\n";
+                return 2;
+            }
+            config.rootfs.enabled = true;
+            config.rootfs.root_size_mb = mb;
+        } else if (arg == "--rootfs-tmp-size-mb" && i + 1 < argc) {
+            std::size_t mb = 0;
+            if (!parse_positive_int(argv[++i], mb)) {
+                std::cerr << "Invalid --rootfs-tmp-size-mb value\n";
+                return 2;
+            }
+            config.rootfs.enabled = true;
+            config.rootfs.tmp_size_mb = mb;
+        } else if (arg == "--rootfs-no-tmp") {
+            config.rootfs.mount_tmp = false;
+        } else if (arg == "--rootfs-no-proc") {
+            config.rootfs.mount_proc = false;
+        } else if (arg == "--rootfs-no-dev") {
+            config.rootfs.mount_dev = false;
+        } else if (arg == "--rootfs-run") {
+            config.rootfs.mount_run = true;
         } else if (arg == "--landlock") {
             config.landlock.enabled = true;
         } else if (arg == "--landlock-ro" && i + 1 < argc) {
@@ -398,8 +467,9 @@ int main(int argc, char* argv[]) {
     }
 
     if (config.enable_user_ns || config.enable_mount_ns || config.enable_pid_ns ||
-        config.enable_net_ns || config.landlock.enabled || config.seccomp.enabled() ||
-        config.resources.enable_cgroups || config.resources.enable_rlimits) {
+        config.enable_net_ns || config.rootfs.enabled || config.landlock.enabled ||
+        config.seccomp.enabled() || config.resources.enable_cgroups ||
+        config.resources.enable_rlimits) {
         std::string requested;
         auto append = [&](std::string_view name) {
             if (!requested.empty()) {
@@ -411,17 +481,12 @@ int main(int argc, char* argv[]) {
         if (config.enable_mount_ns) append("mount_ns");
         if (config.enable_pid_ns) append("pid_ns");
         if (config.enable_net_ns) append("net_ns");
+        if (config.rootfs.enabled) append("rootfs");
         if (config.landlock.enabled) append("landlock");
         if (config.seccomp.enabled()) append("seccomp");
         if (config.resources.enable_cgroups) append("cgroups");
         if (config.resources.enable_rlimits) append("rlimits");
-        std::cerr << "[safebox-run] Isolation requested: " << requested;
-        if ((config.enable_mount_ns || config.enable_pid_ns || config.enable_net_ns) &&
-            !config.enable_user_ns) {
-            std::cerr << " (will fail closed without --user-ns).\n";
-        } else {
-            std::cerr << " (note: constructed rootfs is not implemented yet).\n";
-        }
+        std::cerr << "[safebox-run] Isolation requested: " << requested << "\n";
     } else {
         std::cerr << "[safebox-run] WARNING: isolation is NOT enabled for this run.\n";
     }

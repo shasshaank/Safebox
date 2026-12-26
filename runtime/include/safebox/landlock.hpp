@@ -37,9 +37,12 @@ struct LandlockRuleRaw {
 // Returns > 0 on success, or -1 with errno_out set if unsupported/unavailable.
 int probe_landlock_abi(int& errno_out) noexcept;
 
-// Validates policy structure and checks that every rule path is absolute and
-// exists before spawning the child.
-bool validate_landlock_policy(const LandlockPolicy& policy, std::string& error);
+// Validates policy structure and (unless check_host_exists is false, e.g. when
+// paths live inside a pivot_root'd rootfs) checks that every rule path exists
+// before spawning the child.
+bool validate_landlock_policy(const LandlockPolicy& policy,
+                              std::string& error,
+                              bool check_host_exists = true);
 
 // Applies Landlock restrictions to the calling thread. Must be called inside
 // the child process before execve(2). Sets prctl(PR_SET_NO_NEW_PRIVS, 1) before

@@ -32,7 +32,8 @@ runtime.
 | Mount namespace (`CLONE_NEWNS`) | Verified in SafeBox runtime | Implemented with recursive `MS_REC \| MS_PRIVATE` propagation and optional bounded `tmpfs` mount; verified on the RHEL 9 host. Does not hide host files by itself. |
 | PID namespace (`CLONE_NEWPID`) | Verified in SafeBox runtime | Candidate runs as PID 1 inside the namespace (`getppid() == 0`), supervised from outside by ancestor PID; verified on the RHEL 9 host. `/proc` is not remounted yet. |
 | Network namespace (`CLONE_NEWNET`) | Verified in SafeBox runtime | Verified on the RHEL 9 host via `tests/integration/test_net_ns.py`: distinct `/proc/self/ns/net` `(st_dev, st_ino)`, only `lo` present in `/proc/net/dev`, no host IPv4/IPv6 routes, loopback left **DOWN** (`IFF_LOOPBACK` only, flags `0x8`, `IFF_UP` unset), and TCP `connect()` to both `192.0.2.1:80` and `127.0.0.1:1` fails with `ENETUNREACH`. No veth/NAT/bridge/DNS or controlled network access is implemented. |
-| Landlock ABI version & rules | Verified in SafeBox runtime | `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` returns ABI **6** (`errno = 0`). Implemented ABI-aware ruleset creation/sizing and explicit `--landlock-ro`/`--landlock-rw`/`--landlock-rx`/`--landlock-rwx` policy (no implicit grant of `/`, `$HOME`, or controller dir). Verified on the RHEL 9 host via `tests/integration/test_landlock.py` (including symlink escape denial, controller write denial, ABI mismatch fail-closed, and combined execution with all four namespaces). Landlock `handled_access_net` (ABI ≥ 4) and `scoped` (ABI ≥ 6) are currently left unset (`0`). |
+| Controlled rootfs (`pivot_root(2)`) | Verified in SafeBox runtime | Implemented in `runtime/src/rootfs.cpp`: bounded `tmpfs` root staged under `/tmp/safebox-root-XXXXXX` (private mount namespace), explicit non-recursive read-only/writable bind mounts (preserving locked mount flags on `MS_REMOUNT`), explicit symlinks (e.g., `/bin -> usr/bin`, `/lib -> usr/lib`, `/lib64 -> usr/lib64`), isolated `/tmp`, optional `/run`, minimal `/dev` (`null`, `zero`, `random`, `urandom` only), fresh PID-namespace `procfs` mounted before `pivot_root(2)`, and verified detachment/removal of `/.old_root` via `umount2(MNT_DETACH)` + `rmdir(2)`. Verified on the RHEL 9 host via `tests/integration/test_rootfs.py` (including full 9-layer stack with Landlock, seccomp, cgroups v2, and rlimits). |
+| Landlock ABI version & rules | Verified in SafeBox runtime | `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` returns ABI **6** (`errno = 0`). Implemented ABI-aware ruleset creation/sizing and explicit `--landlock-ro`/`--landlock-rw`/`--landlock-rx`/`--landlock-rwx` policy (no implicit grant of `/`, `$HOME`, or controller dir). Verified on the RHEL 9 host via `tests/integration/test_landlock.py` (including symlink escape denial, controller write denial, ABI mismatch fail-closed, and combined execution with all four namespaces). When `--rootfs` is enabled, Landlock rules are validated inside the new root *after* `pivot_root(2)`. Landlock `handled_access_net` (ABI ≥ 4) and `scoped` (ABI ≥ 6) are currently left unset (`0`). |
 | `seccomp` / `seccomp-bpf` | Verified in SafeBox runtime | Implemented as a classic BPF default-deny x86_64 allowlist (no `libseccomp` dependency) using `prctl(PR_SET_NO_NEW_PRIVS, 1)` + `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER)`. Enforces `AUDIT_ARCH_X86_64` and rejects the x32 ABI bit (`0x40000000`) with `SECCOMP_RET_KILL_PROCESS`, blocks `clone3` (`ENOSYS` fallback to `clone`), rejects `CLONE_NEW*` flags in `clone(2)`, restricts `prctl(2)` to safe metadata ops (blocking `PR_SET_SECCOMP`), and denies all unlisted syscalls with `EPERM`. Verified on the RHEL 9 host via `tests/integration/test_seccomp.py` (both standalone and combined with Landlock and all four namespaces). Note: inside the development tool shell, an outer `SECCOMP_MODE_FILTER` already exists (`PR_GET_SECCOMP == 2`), blocking nested `clone(CLONE_NEW*)` with `ENOSYS`. |
 
 ### Enabled in Kernel Config or Present Only (Not Yet Exercised by SafeBox)
@@ -76,18 +77,21 @@ Inside the child process (`child_entry`), isolation is applied in strict order b
 3. Mount namespace setup (`MS_REC | MS_PRIVATE`, optional bounded `tmpfs` → `'M'`).
 4. PID namespace check (`getpid() == 1` → `'P'`).
 5. Network namespace check (`/proc/self/ns/net` `(st_dev, st_ino)` differs from parent → `'N'`).
-6. Redirect `stdin` to `/dev/null`; `dup2` `stdout`/`stderr`; `chdir` if configured.
-7. Landlock (`prctl(PR_SET_NO_NEW_PRIVS, 1)` → create ruleset → add `O_PATH` rules → `landlock_restrict_self(2)` → `'L'`).
-8. Seccomp-BPF (`prctl(PR_SET_NO_NEW_PRIVS, 1)` → `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER)` → `'S'`).
-9. Final confirmation (`'C'`), close `ready_write`, and call `execve(2)`.
+6. Controlled rootfs via `pivot_root(2)` (optional: `tmpfs` root, explicit non-recursive bind mounts with preserved locked flags, symlinks, `/tmp`, `/run`, minimal `/dev`, fresh PID-namespace `procfs` mounted before `pivot_root(2)`, `umount2("/.old_root", MNT_DETACH)` + `rmdir` + verify `ENOENT` → `'F'`).
+7. Redirect `stdin` to `/dev/null` (from the new root when `mount_dev` is enabled); `dup2` `stdout`/`stderr`; `chdir`.
+8. Landlock (`prctl(PR_SET_NO_NEW_PRIVS, 1)` → create ruleset → add `O_PATH` rules inside the active root → `landlock_restrict_self(2)` → `'L'`).
+9. POSIX rlimits (`setrlimit(2)` with soft == hard → `'r'` + bitmask).
+10. Seccomp-BPF (`prctl(PR_SET_NO_NEW_PRIVS, 1)` → `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER)` → `'S'`).
+11. Final confirmation (`'C'`), close `ready_write`, and call `execve(2)`.
 
 Enforcement is opt-in per flag, and whenever a flag is enabled it is **required and fail-closed**: failure prevents `execve(2)` and reports accurate partial status for earlier layers.
 
 ## Limitations & Remaining Attack Surfaces
 
 - **Shared host kernel:** SafeBox is not VM-level isolation; kernel vulnerabilities remain in scope.
-- **No resource limits yet:** cgroups v2 CPU/memory/PID limits are not implemented.
-- **No constructed rootfs / remounted `/proc` or `/sys`:** Metadata syscalls not covered by Landlock (such as `stat(2)`, `access(2)`, `chdir(2)`) and directory enumeration of host `/proc` or `/sys` remain visible.
+- **No delegated `cpu` cgroup controller:** Rootless `memory.max`, `memory.swap.max`, `pids.max`, and `cgroup.kill` work on this host; `cpu.max` is not delegated to `user@1000.service` (use `RLIMIT_CPU` for CPU time and parent timeout for wall-clock time).
+- **No built-in language runtime profiles or container images:** Callers must explicitly pass dependency bind mounts (e.g., `/usr`, `/etc/ld.so.cache`, symlinks for merged-`/usr`).
+- **Root tmpfs is user-owned unless constrained by Landlock:** When `--rootfs` is used *without* Landlock, the candidate can create files inside the root `tmpfs` itself (still bounded by `root_size_mb` and completely invisible to the host). Pair `--rootfs` with `--landlock-*` to deny writes outside `/workspace` (and `/tmp` if omitted).
 - **Permissive baseline seccomp syscalls:** The default allowlist permits `socket`/`connect`/`bind`/`listen`, `memfd_create`, `ioctl`, and `clone`/`fork`/`execve` (without `CLONE_NEW*`) to support general Python/pytest workloads. Tighter per-profile filters can be added later.
 - **Landlock `net`/`scope` unused:** `handled_access_net` and `scoped` are left `0` (network isolation relies on `CLONE_NEWNET`).
 

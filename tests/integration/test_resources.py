@@ -362,7 +362,9 @@ print(json.dumps({
         "--", PYTHON, "-c", script,
     ])
     assert rc == 0, f"expected success, got rc={rc}, error={data.get('error')!r}"
-    assert all(data["isolation"].values()), f"expected all isolation flags true, got {data['isolation']}"
+    for layer in ("user_ns", "mount_ns", "pid_ns", "net_ns", "landlock", "seccomp", "cgroups", "rlimits"):
+        assert data["isolation"][layer] is True, f"expected {layer}=True, got {data['isolation']}"
+    assert data["isolation"]["rootfs"] is False
     assert data["resources"]["cgroup_cleaned_up"] is True
     out = json.loads(data["stdout"])
     assert out["pid"] == 1

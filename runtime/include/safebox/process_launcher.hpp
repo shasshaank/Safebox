@@ -2,6 +2,7 @@
 
 #include "safebox/landlock.hpp"
 #include "safebox/resources.hpp"
+#include "safebox/rootfs.hpp"
 #include "safebox/seccomp.hpp"
 
 #include <sys/types.h>
@@ -19,6 +20,7 @@ struct IsolationStatus {
     bool mount_ns{false};
     bool pid_ns{false};
     bool net_ns{false};
+    bool rootfs{false};
     bool landlock{false};
     bool seccomp{false};
     bool cgroups{false};
@@ -83,12 +85,18 @@ struct LaunchConfig {
     // Optional resource enforcement policy (cgroups v2 aggregate limits and/or
     // per-process POSIX rlimits). Wall-clock timeout remains controlled by `timeout`.
     ResourcePolicy resources;
+    // Optional controlled root filesystem constructed via pivot_root(2) inside
+    // the private mount namespace (requires enable_user_ns and enable_mount_ns).
+    RootfsPolicy rootfs;
 };
 
 struct LaunchResult {
     pid_t child_pid{-1};
     // Runtime-detected Landlock ABI version when Landlock was requested (0 otherwise).
     int landlock_abi{0};
+    // Whether the temporary rootfs staging directory was cleanly removed (when rootfs enabled).
+    bool rootfs_staging_cleaned_up{false};
+    std::string rootfs_staging_dir;
     std::string stdout_data;
     std::string stderr_data;
     bool stdout_truncated{false};
