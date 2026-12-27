@@ -22,6 +22,8 @@ struct EvidenceBundle {
     std::string schema_version{kEvidenceSchemaVersion};
     std::string timestamp;
     std::string policy_id;
+    std::string policy_schema_version;
+    std::string policy_sha256;
     std::string workflow_mode;  // "" | "wrap" | "snapshot"
     std::string candidate_id;   // Deterministic SHA-256 candidate identity
     std::string run_status;  // verified | partially_verified | failed | incomplete_security | infrastructure_error

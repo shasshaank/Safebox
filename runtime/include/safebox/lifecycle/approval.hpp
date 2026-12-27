@@ -19,6 +19,7 @@ struct ReviewSummary {
     std::string baseline_oid;
     std::string candidate_id;
     std::string policy_id;
+    std::string policy_sha256;
     std::string manifest_sha256;
 
     std::size_t changes_count{0};
@@ -54,6 +55,7 @@ struct ApprovalRecord {
     std::string baseline_oid;
     std::string candidate_id;
     std::string policy_id;
+    std::string policy_sha256;
     std::string manifest_sha256;
     std::string approver;
     std::string approved_at;

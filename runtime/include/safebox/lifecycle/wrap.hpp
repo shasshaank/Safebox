@@ -43,6 +43,13 @@ struct WrapResult {
     std::string run_status;
     std::string baseline_oid;
     std::string candidate_id;
+    std::string policy_id;
+    std::string policy_schema_version;
+    std::string policy_sha256;
+    bool egress_enabled{false};
+    std::size_t egress_allowed{0};
+    std::size_t egress_denied{0};
+    std::string egress_audit_artifact;
     LifecycleState lifecycle_state{LifecycleState::Created};
     FailureState failure_state{FailureState::None};
     bool bundle_complete{false};

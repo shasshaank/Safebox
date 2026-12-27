@@ -7,6 +7,7 @@
 #include "safebox/execution/test_runner.hpp"
 #include "safebox/git/repository.hpp"
 #include "safebox/lifecycle/snapshot.hpp"
+#include "safebox/net/egress_proxy.hpp"
 #include "safebox/provenance/test_provenance.hpp"
 #include "safebox/provenance/verification_plan.hpp"
 #include "safebox/unique_fd.hpp"
@@ -136,6 +137,8 @@ void finish_verification_pipeline(
     const std::string run_id = rec.run_id;
     auto bundle = evidence::build_evidence_bundle(
         run_id, policy.policy_id, cs, impact, prov, plan, results, summary, /*complete=*/true);
+    bundle.policy_schema_version = policy.schema_version;
+    bundle.policy_sha256 = policy.policy_sha256;
     bundle.workflow_mode = workflow_mode_name(mode);
     bundle.candidate_id = candidate_id;
     bundle.candidate_changes_json = serialize_candidate_changes_json(
@@ -149,6 +152,9 @@ void finish_verification_pipeline(
     out.run_status = bundle.run_status;
     out.baseline_oid = cs.baseline_oid;
     out.candidate_id = candidate_id;
+    out.policy_id = policy.policy_id;
+    out.policy_schema_version = policy.schema_version;
+    out.policy_sha256 = policy.policy_sha256;
     out.bundle_complete = write_res.complete;
     out.security_enforcement_complete = bundle.security_enforcement_complete;
     out.signed_ok = write_res.signed_ok;
@@ -254,6 +260,28 @@ WrapResult run_wrapped_agent(const WrapConfig& config) {
         return out;
     }
     rec.policy_id = policy.policy_id;
+    out.policy_id = policy.policy_id;
+    out.policy_schema_version = policy.schema_version;
+    out.policy_sha256 = policy.policy_sha256;
+    out.egress_enabled = policy.egress.enabled;
+
+    // Optional host-side controlled AF_UNIX egress proxy (deny-by-default).
+    // Agent remains inside isolated CLONE_NEWNET with loopback DOWN.
+    std::unique_ptr<net::EgressProxy> egress_proxy;
+    if (policy.egress.enabled) {
+        egress_proxy = std::make_unique<net::EgressProxy>(policy.egress);
+        if (!egress_proxy->start(err)) {
+            rec.record_failure(FailureState::InfrastructureFailure,
+                               "failed to start egress proxy: " + err);
+            persist_state(config.evidence_dir, rec);
+            out.failure_state = rec.failure_state;
+            out.error_message = "failed to start egress proxy: " + err;
+            return out;
+        }
+        out.network_note =
+            "Controlled AF_UNIX egress proxy enabled (hostname/port-level filtering only; "
+            "no TLS interception; direct AF_INET/AF_INET6 disabled inside CLONE_NEWNET).";
+    }
 
     git::GitRepository repo;
     if (!git::GitRepository::open(config.repo_path, repo, err)) {
@@ -289,6 +317,9 @@ WrapResult run_wrapped_agent(const WrapConfig& config) {
     }
     cfg.working_directory = "/workspace";
     cfg.env = policy.env_allowlist;
+    if (egress_proxy) {
+        cfg.env.push_back(std::string("SAFEBOX_EGRESS_SOCKET=") + net::kSandboxEgressSocketPath);
+    }
     const std::uint64_t agent_timeout =
         (config.agent_timeout_ms > 0) ? config.agent_timeout_ms : policy.timeout_ms;
     cfg.timeout = std::chrono::milliseconds(static_cast<std::int64_t>(agent_timeout));
@@ -303,6 +334,11 @@ WrapResult run_wrapped_agent(const WrapConfig& config) {
     cfg.rootfs.mount_tmp = true;
     cfg.rootfs.mount_proc = true;
     cfg.rootfs.mount_dev = true;
+    if (egress_proxy) {
+        cfg.rootfs.mount_run = true;
+        cfg.rootfs.mounts.push_back(
+            {egress_proxy->socket_path(), net::kSandboxEgressSocketPath, true, false, false});
+    }
     cfg.rootfs.mounts.push_back({"/usr", "/usr", false, true, false});
     cfg.rootfs.mounts.push_back({"/etc/ld.so.cache", "/etc/ld.so.cache", false, false, false});
     // Only the isolated candidate workspace is mounted writable at /workspace.
@@ -322,6 +358,9 @@ WrapResult run_wrapped_agent(const WrapConfig& config) {
     cfg.landlock.rules.push_back({"/proc", true, false, false});
     cfg.landlock.rules.push_back({"/tmp", true, true, false});
     cfg.landlock.rules.push_back({"/workspace", true, true, false});
+    if (egress_proxy) {
+        cfg.landlock.rules.push_back({net::kSandboxEgressSocketPath, true, true, false});
+    }
     for (const auto& p : policy.extra_landlock_rx_paths) {
         cfg.landlock.rules.push_back({p, true, false, true});
     }
@@ -364,6 +403,18 @@ WrapResult run_wrapped_agent(const WrapConfig& config) {
 
     const auto start = std::chrono::steady_clock::now();
     LaunchResult lr = run_process(cfg);
+    std::string egress_audit_data;
+    if (egress_proxy) {
+        egress_proxy->stop();
+        const auto est = egress_proxy->stats();
+        out.egress_allowed = est.allowed_connections;
+        out.egress_denied = est.denied_connections;
+        egress_audit_data = egress_proxy->audit_jsonl();
+        std::string aerr;
+        out.egress_audit_artifact = "logs/egress_audit.jsonl";
+        (void)write_log_0400(config.evidence_dir + "/" + out.egress_audit_artifact,
+                             egress_audit_data, aerr);
+    }
     out.agent.duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - start)
                                 .count();
@@ -468,6 +519,9 @@ WrapResult run_wrapped_agent(const WrapConfig& config) {
         {agent_stdout_rel, lr.stdout_data},
         {agent_stderr_rel, lr.stderr_data},
     };
+    if (!out.egress_audit_artifact.empty()) {
+        extra_artifacts[out.egress_audit_artifact] = egress_audit_data;
+    }
     finish_verification_pipeline(
         WorkflowMode::Wrap, repo, ws.work_dir(), candidate_id, cs, captured,
         promotable, non_promotable_reason, policy, config.evidence_dir,
@@ -510,6 +564,28 @@ WrapResult run_snapshot_verification(const SnapshotVerifyConfig& config) {
         return out;
     }
     rec.policy_id = policy.policy_id;
+    out.policy_id = policy.policy_id;
+    out.policy_schema_version = policy.schema_version;
+    out.policy_sha256 = policy.policy_sha256;
+    out.egress_enabled = policy.egress.enabled;
+
+    // Optional host-side controlled AF_UNIX egress proxy (deny-by-default).
+    // Agent remains inside isolated CLONE_NEWNET with loopback DOWN.
+    std::unique_ptr<net::EgressProxy> egress_proxy;
+    if (policy.egress.enabled) {
+        egress_proxy = std::make_unique<net::EgressProxy>(policy.egress);
+        if (!egress_proxy->start(err)) {
+            rec.record_failure(FailureState::InfrastructureFailure,
+                               "failed to start egress proxy: " + err);
+            persist_state(config.evidence_dir, rec);
+            out.failure_state = rec.failure_state;
+            out.error_message = "failed to start egress proxy: " + err;
+            return out;
+        }
+        out.network_note =
+            "Controlled AF_UNIX egress proxy enabled (hostname/port-level filtering only; "
+            "no TLS interception; direct AF_INET/AF_INET6 disabled inside CLONE_NEWNET).";
+    }
 
     git::GitRepository repo;
     if (!git::GitRepository::open(config.repo_path, repo, err)) {

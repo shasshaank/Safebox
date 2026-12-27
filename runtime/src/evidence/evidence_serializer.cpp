@@ -339,6 +339,12 @@ EvidenceWriteResult write_evidence_bundle(const EvidenceBundle& bundle,
         {"summary", build_summary_json(bundle)},
         {"warnings", str_vec_to_json(bundle.analysis_warnings)},
     };
+    if (!bundle.policy_schema_version.empty()) {
+        manifest_fields["policy_schema_version"] = json::Value::make_string(bundle.policy_schema_version);
+    }
+    if (!bundle.policy_sha256.empty()) {
+        manifest_fields["policy_sha256"] = json::Value::make_string(bundle.policy_sha256);
+    }
     if (!bundle.workflow_mode.empty()) {
         manifest_fields["workflow_mode"] = json::Value::make_string(bundle.workflow_mode);
     }

@@ -1,6 +1,7 @@
 #include "safebox/execution/test_runner.hpp"
 
 #include "safebox/evidence/crypto.hpp"
+#include "safebox/policy/policy.hpp"
 #include "safebox/unique_fd.hpp"
 #include "safebox/util/json.hpp"
 
@@ -72,72 +73,6 @@ private:
     std::string path_;
     bool created_{false};
 };
-
-bool read_policy_file(const std::string& path, std::string& out, std::string& error) {
-    UniqueFd fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
-    if (!fd) {
-        error = "failed to open policy file " + path + ": " + std::strerror(errno);
-        return false;
-    }
-    struct stat st{};
-    if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
-        error = "policy path is not a regular file: " + path;
-        return false;
-    }
-    out.clear();
-    std::array<char, 4096> buf{};
-    for (;;) {
-        ssize_t n = ::read(fd.get(), buf.data(), buf.size());
-        if (n > 0) {
-            out.append(buf.data(), static_cast<std::size_t>(n));
-            if (out.size() > 1024 * 1024) {
-                error = "policy file too large";
-                return false;
-            }
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) {
-            error = "failed to read policy file: " + std::string(std::strerror(errno));
-            return false;
-        }
-        break;
-    }
-    return true;
-}
-
-bool get_string_array(const json::Value* val, std::vector<std::string>& out, std::string& error,
-                      const char* field) {
-    if (!val) return true;
-    if (!val->is_array()) {
-        error = std::string("policy field '") + field + "' must be an array of strings";
-        return false;
-    }
-    out.clear();
-    for (const auto& elem : val->array_val) {
-        if (!elem.is_string() || elem.string_val.empty()) {
-            error = std::string("policy field '") + field + "' must contain non-empty strings";
-            return false;
-        }
-        out.push_back(elem.string_val);
-    }
-    return true;
-}
-
-bool get_opt_u64(const json::Value* val, std::optional<std::uint64_t>& out,
-                 std::string& error, const char* field) {
-    if (!val) return true;
-    if (val->is_null()) {
-        out.reset();
-        return true;
-    }
-    if (!val->is_int() || val->int_val < 0) {
-        error = std::string("policy field '") + field + "' must be a non-negative integer";
-        return false;
-    }
-    out = static_cast<std::uint64_t>(val->int_val);
-    return true;
-}
 
 bool security_controls_satisfied(const IsolationStatus& req,
                                  const IsolationStatus& enf,
@@ -394,148 +329,16 @@ std::string utc_timestamp_iso8601() {
 }
 
 bool load_execution_policy(const std::string& path, ExecutionPolicy& out, std::string& error) {
-    out = ExecutionPolicy{};
-    std::string content;
-    if (!read_policy_file(path, content, error)) {
+    const auto res = policy::load_and_validate_policy(path);
+    if (!res.ok) {
+        error.clear();
+        for (std::size_t i = 0; i < res.errors.size(); ++i) {
+            if (i > 0) error += "; ";
+            error += res.errors[i];
+        }
         return false;
     }
-    json::Value root;
-    if (!json::parse(content, root, error) || !root.is_object()) {
-        if (error.empty()) error = "policy file must be a JSON object";
-        return false;
-    }
-
-    if (const auto* v = root.find("policy_id")) {
-        if (!v->is_string() || v->string_val.empty()) {
-            error = "policy_id must be a non-empty string";
-            return false;
-        }
-        out.policy_id = v->string_val;
-    }
-    if (!get_string_array(root.find("test_command_prefix"), out.test_command_prefix, error,
-                          "test_command_prefix")) {
-        return false;
-    }
-    if (out.test_command_prefix.empty() || out.test_command_prefix.front().front() != '/') {
-        error = "test_command_prefix[0] must be an absolute executable path";
-        return false;
-    }
-    if (!get_string_array(root.find("env_allowlist"), out.env_allowlist, error, "env_allowlist")) {
-        return false;
-    }
-    if (!get_string_array(root.find("extra_landlock_rx_paths"), out.extra_landlock_rx_paths, error,
-                          "extra_landlock_rx_paths")) {
-        return false;
-    }
-    if (!get_string_array(root.find("extra_landlock_ro_paths"), out.extra_landlock_ro_paths, error,
-                          "extra_landlock_ro_paths")) {
-        return false;
-    }
-
-    if (const auto* v = root.find("extra_ro_mounts")) {
-        if (!v->is_array()) {
-            error = "extra_ro_mounts must be an array of objects";
-            return false;
-        }
-        for (const auto& item : v->array_val) {
-            if (!item.is_object()) {
-                error = "extra_ro_mounts entries must be objects";
-                return false;
-            }
-            const auto* src = item.find("source");
-            const auto* dst = item.find("destination");
-            if (!src || !src->is_string() || !dst || !dst->is_string()) {
-                error = "extra_ro_mounts entries require string 'source' and 'destination'";
-                return false;
-            }
-            ExtraMount em;
-            em.source = src->string_val;
-            em.destination = dst->string_val;
-            if (const auto* ex = item.find("allow_exec"); ex && ex->is_bool()) {
-                em.allow_exec = ex->bool_val;
-            }
-            out.extra_ro_mounts.push_back(std::move(em));
-        }
-    }
-
-    if (const auto* v = root.find("additional_tests")) {
-        if (!v->is_array()) {
-            error = "additional_tests must be an array";
-            return false;
-        }
-        for (const auto& item : v->array_val) {
-            if (!item.is_object()) {
-                error = "additional_tests entries must be objects";
-                return false;
-            }
-            const auto* id = item.find("id");
-            const auto* cmd = item.find("command");
-            if (!id || !id->is_string() || id->string_val.empty()) {
-                error = "additional_tests entries require non-empty string 'id'";
-                return false;
-            }
-            ApprovedTestCommand atc;
-            atc.id = id->string_val;
-            if (!get_string_array(cmd, atc.command, error, "additional_tests.command") ||
-                atc.command.empty() || atc.command.front().front() != '/') {
-                if (error.empty()) error = "additional_tests command must start with absolute path";
-                return false;
-            }
-            out.additional_tests.push_back(std::move(atc));
-        }
-    }
-
-    auto read_bool = [&](const char* k, bool& dst) {
-        if (const auto* v = root.find(k)) {
-            if (!v->is_bool()) {
-                error = std::string("policy field '") + k + "' must be boolean";
-                return false;
-            }
-            dst = v->bool_val;
-        }
-        return true;
-    };
-    if (!read_bool("include_candidate_modified", out.include_candidate_modified) ||
-        !read_bool("include_candidate_added", out.include_candidate_added) ||
-        !read_bool("allow_network", out.allow_network) ||
-        !read_bool("writable_workspace", out.writable_workspace) ||
-        !read_bool("require_isolation", out.require_isolation) ||
-        !read_bool("enable_cgroups", out.enable_cgroups) ||
-        !read_bool("require_cgroups", out.require_cgroups)) {
-        return false;
-    }
-
-    if (const auto* v = root.find("cgroup_parent")) {
-        if (!v->is_string()) {
-            error = "cgroup_parent must be a string";
-            return false;
-        }
-        out.cgroup_parent = v->string_val;
-    }
-    if (const auto* v = root.find("timeout_ms")) {
-        if (!v->is_int() || v->int_val <= 0) {
-            error = "timeout_ms must be a positive integer";
-            return false;
-        }
-        out.timeout_ms = static_cast<std::uint64_t>(v->int_val);
-    }
-    if (const auto* v = root.find("max_output_bytes")) {
-        if (!v->is_int() || v->int_val <= 0) {
-            error = "max_output_bytes must be a positive integer";
-            return false;
-        }
-        out.max_output_bytes = static_cast<std::size_t>(v->int_val);
-    }
-
-    if (!get_opt_u64(root.find("memory_bytes"), out.memory_bytes, error, "memory_bytes") ||
-        !get_opt_u64(root.find("cpu_seconds"), out.cpu_seconds, error, "cpu_seconds") ||
-        !get_opt_u64(root.find("max_pids"), out.max_pids, error, "max_pids") ||
-        !get_opt_u64(root.find("max_open_files"), out.max_open_files, error, "max_open_files") ||
-        !get_opt_u64(root.find("max_file_size_bytes"), out.max_file_size_bytes, error, "max_file_size_bytes") ||
-        !get_opt_u64(root.find("max_core_bytes"), out.max_core_bytes, error, "max_core_bytes") ||
-        !get_opt_u64(root.find("address_space_bytes"), out.address_space_bytes, error, "address_space_bytes")) {
-        return false;
-    }
+    out = res.policy;
     return true;
 }
 

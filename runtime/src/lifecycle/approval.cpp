@@ -111,6 +111,7 @@ bool load_approval_record(const std::string& approval_path,
     out.baseline_oid = get_str_field(&root, "baseline_oid");
     out.candidate_id = get_str_field(&root, "candidate_id");
     out.policy_id = get_str_field(&root, "policy_id");
+    out.policy_sha256 = get_str_field(&root, "policy_sha256");
     out.manifest_sha256 = get_str_field(&root, "manifest_sha256");
     out.approver = get_str_field(&root, "approver");
     out.approved_at = get_str_field(&root, "approved_at");
@@ -348,6 +349,7 @@ bool approve_evidence(const ApproveOptions& options, ApproveResult& out) {
     const std::string baseline_oid = get_str_field(&manifest, "baseline_oid");
     const std::string candidate_id = get_str_field(&manifest, "candidate_id");
     const std::string policy_id = get_str_field(&manifest, "policy_id");
+    const std::string policy_sha256 = get_str_field(&manifest, "policy_sha256");
     const std::string run_id = get_str_field(&manifest, "run_id");
     if (candidate_id.empty() || baseline_oid.empty()) {
         out.error_message = "evidence manifest missing baseline_oid or candidate_id; cannot bind approval";
@@ -379,6 +381,7 @@ bool approve_evidence(const ApproveOptions& options, ApproveResult& out) {
     app.baseline_oid = baseline_oid;
     app.candidate_id = candidate_id;
     app.policy_id = policy_id;
+    app.policy_sha256 = policy_sha256;
     app.manifest_sha256 = manifest_sha256;
     app.approver = options.approver.empty() ? "human" : options.approver;
     app.approved_at = execution::utc_timestamp_iso8601();
@@ -392,6 +395,7 @@ bool approve_evidence(const ApproveOptions& options, ApproveResult& out) {
         {"baseline_oid", json::Value::make_string(app.baseline_oid)},
         {"candidate_id", json::Value::make_string(app.candidate_id)},
         {"policy_id", json::Value::make_string(app.policy_id)},
+        {"policy_sha256", json::Value::make_string(app.policy_sha256)},
         {"manifest_sha256", json::Value::make_string(app.manifest_sha256)},
         {"approver", json::Value::make_string(app.approver)},
         {"approved_at", json::Value::make_string(app.approved_at)},

@@ -10,6 +10,7 @@
 #include "safebox/lifecycle/promoter.hpp"
 #include "safebox/lifecycle/state.hpp"
 #include "safebox/lifecycle/wrap.hpp"
+#include "safebox/policy/policy.hpp"
 #include "safebox/provenance/test_provenance.hpp"
 #include "safebox/provenance/verification_plan.hpp"
 
@@ -253,6 +254,9 @@ void print_usage(const char* prog) {
               << "  " << prog << " review DIR [--public-key PEM] [--format text|json]\n"
               << "  " << prog << " approve DIR [--public-key PEM] [--require-signature] [--approver NAME] [--approval-file PATH] [--note TEXT]\n"
               << "  " << prog << " promote DIR --repo PATH [--public-key PEM] [--require-signature] [--approval-file PATH]\n"
+              << "  " << prog << " policy validate|show|id FILE\n"
+              << "  " << prog << " policy defaults\n"
+              << "  " << prog << " policy template strict-offline|local-development|remote-agent|test-verification\n"
               << "  " << prog << " verify-evidence DIR [--public-key PEM]\n";
 }
 
@@ -268,6 +272,15 @@ void print_wrap_result_json(const safebox::lifecycle::WrapResult& r,
               << "  \"failure_state\": \"" << safebox::lifecycle::failure_state_name(r.failure_state) << "\",\n"
               << "  \"baseline_oid\": \"" << json_escape(r.baseline_oid) << "\",\n"
               << "  \"candidate_id\": \"" << json_escape(r.candidate_id) << "\",\n"
+              << "  \"policy_id\": \"" << json_escape(r.policy_id) << "\",\n"
+              << "  \"policy_schema_version\": \"" << json_escape(r.policy_schema_version) << "\",\n"
+              << "  \"policy_sha256\": \"" << json_escape(r.policy_sha256) << "\",\n"
+              << "  \"egress\": {\n"
+              << "    \"enabled\": " << (r.egress_enabled ? "true" : "false") << ",\n"
+              << "    \"allowed_connections\": " << r.egress_allowed << ",\n"
+              << "    \"denied_connections\": " << r.egress_denied << ",\n"
+              << "    \"audit_artifact\": \"" << json_escape(r.egress_audit_artifact) << "\"\n"
+              << "  },\n"
               << "  \"bundle_complete\": " << (r.bundle_complete ? "true" : "false") << ",\n"
               << "  \"security_enforcement_complete\": " << (r.security_enforcement_complete ? "true" : "false") << ",\n"
               << "  \"signed\": " << (r.signed_ok ? "true" : "false") << ",\n"
@@ -544,6 +557,68 @@ int cmd_promote(int argc, char* argv[]) {
     return res.ok ? 0 : 1;
 }
 
+int cmd_policy(int argc, char* argv[]) {
+    if (argc < 3) {
+        print_usage(argv[0]);
+        return 2;
+    }
+    const std::string_view sub = argv[2];
+    if (sub == "defaults") {
+        safebox::execution::ExecutionPolicy def;
+        std::cout << safebox::policy::serialize_canonical_policy(def, true);
+        return 0;
+    }
+    if (sub == "template") {
+        if (argc < 4) {
+            std::cerr << "Error: policy template requires a template name\n";
+            return 2;
+        }
+        std::string json_out, err;
+        if (!safebox::policy::get_policy_template(argv[3], json_out, err)) {
+            std::cerr << "Error: " << err << "\n";
+            return 2;
+        }
+        std::cout << json_out;
+        return 0;
+    }
+    if (sub == "validate" || sub == "show" || sub == "id") {
+        if (argc < 4) {
+            std::cerr << "Error: policy " << sub << " requires a policy file path\n";
+            return 2;
+        }
+        const auto res = safebox::policy::load_and_validate_policy(argv[3]);
+        if (sub == "validate") {
+            std::cout << "{\n"
+                      << "  \"ok\": " << (res.ok ? "true" : "false") << ",\n"
+                      << "  \"schema_version\": \"" << json_escape(res.schema_version) << "\",\n"
+                      << "  \"policy_id\": \"" << json_escape(res.policy_id) << "\",\n"
+                      << "  \"policy_sha256\": \"" << json_escape(res.policy_sha256) << "\",\n"
+                      << "  \"migrated_from_legacy\": " << (res.migrated_from_legacy ? "true" : "false") << ",\n"
+                      << "  \"warnings\": ";
+            write_str_array(std::cout, res.warnings);
+            std::cout << ",\n  \"errors\": ";
+            write_str_array(std::cout, res.errors);
+            std::cout << "\n}\n";
+            return res.ok ? 0 : 1;
+        }
+        if (!res.ok) {
+            for (const auto& e : res.errors) {
+                std::cerr << "Error: " << e << "\n";
+            }
+            return 1;
+        }
+        if (sub == "id") {
+            std::cout << res.policy_sha256 << "\n";
+            return 0;
+        }
+        std::cout << safebox::policy::serialize_canonical_policy(res.policy, true);
+        return 0;
+    }
+    std::cerr << "Unknown policy subcommand: " << sub << "\n";
+    print_usage(argv[0]);
+    return 2;
+}
+
 int cmd_verify_evidence(int argc, char* argv[]) {
     if (argc < 3) {
         print_usage(argv[0]);
@@ -602,6 +677,9 @@ int main(int argc, char* argv[]) {
     }
     if (cmd == "promote") {
         return cmd_promote(argc, argv);
+    }
+    if (cmd == "policy") {
+        return cmd_policy(argc, argv);
     }
     if (cmd == "verify-evidence") {
         return cmd_verify_evidence(argc, argv);

@@ -172,6 +172,14 @@ private:
                             error = "invalid \\u escape sequence";
                             return false;
                         }
+                        if (cp == 0) {
+                            error = "embedded NUL (\\u0000) is not allowed in SafeBox JSON strings";
+                            return false;
+                        }
+                        if (cp >= 0xD800 && cp <= 0xDFFF) {
+                            error = "UTF-16 surrogate code points are not allowed in SafeBox JSON strings";
+                            return false;
+                        }
                         if (cp < 0x80) {
                             out.push_back(static_cast<char>(cp));
                         } else if (cp < 0x800) {
@@ -343,6 +351,11 @@ std::string serialize(const Value& value, bool pretty) {
 }
 
 bool parse(const std::string& input, Value& out, std::string& error) {
+    constexpr std::size_t kMaxJsonInputBytes = 64 * 1024 * 1024;
+    if (input.size() > kMaxJsonInputBytes) {
+        error = "JSON input exceeds maximum allowed size";
+        return false;
+    }
     Parser p(input);
     return p.parse_root(out, error);
 }

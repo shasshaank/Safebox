@@ -40,8 +40,24 @@ struct ExtraMount {
     bool allow_exec{false};
 };
 
+struct EgressPolicy {
+    bool enabled{false};
+    std::vector<std::string> allowed_hosts;
+    std::vector<int> allowed_ports{443};
+    bool allow_ip_literals{false};
+    bool allow_private_ips{false};
+    std::uint64_t connect_timeout_ms{5000};
+    std::uint64_t request_timeout_ms{15000};
+    std::size_t max_request_bytes{1 * 1024 * 1024};
+    std::size_t max_response_bytes{4 * 1024 * 1024};
+    std::size_t max_connections{32};
+};
+
 struct ExecutionPolicy {
+    std::string schema_version{"1.0"};
     std::string policy_id{"default"};
+    std::string policy_sha256;
+    bool schema_migrated_from_legacy{false};
     // Explicit argv prefix for discovered Python/pytest tests.
     // Must be approved in the trusted policy file (never read from candidate repo).
     std::vector<std::string> test_command_prefix{"/usr/bin/python3.12", "-m", "pytest", "-q"};
@@ -78,6 +94,7 @@ struct ExecutionPolicy {
     std::optional<std::uint64_t> max_file_size_bytes{16 * 1024 * 1024};
     std::optional<std::uint64_t> max_core_bytes{0};
     std::optional<std::uint64_t> address_space_bytes;
+    EgressPolicy egress;
 };
 
 struct TestExecutionResult {

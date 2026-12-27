@@ -1,0 +1,53 @@
+{
+  "additional_tests": [],
+  "address_space_bytes": null,
+  "allow_network": false,
+  "cgroup_parent": "",
+  "cpu_seconds": 60,
+  "egress": {
+    "allow_ip_literals": false,
+    "allow_private_ips": false,
+    "allowed_hosts": [
+      "api.example.com"
+    ],
+    "allowed_ports": [
+      443
+    ],
+    "connect_timeout_ms": 5000,
+    "enabled": true,
+    "max_connections": 32,
+    "max_request_bytes": 1048576,
+    "max_response_bytes": 4194304,
+    "request_timeout_ms": 15000
+  },
+  "enable_cgroups": true,
+  "env_allowlist": [
+    "PATH=/usr/local/bin:/usr/bin:/bin",
+    "LANG=C.UTF-8",
+    "PYTHONDONTWRITEBYTECODE=1",
+    "PYTHONNOUSERSITE=1"
+  ],
+  "extra_landlock_ro_paths": [],
+  "extra_landlock_rx_paths": [],
+  "extra_ro_mounts": [],
+  "include_candidate_added": true,
+  "include_candidate_modified": true,
+  "max_core_bytes": 0,
+  "max_file_size_bytes": 16777216,
+  "max_open_files": 256,
+  "max_output_bytes": 1048576,
+  "max_pids": 64,
+  "memory_bytes": 536870912,
+  "policy_id": "remote-agent",
+  "require_cgroups": false,
+  "require_isolation": true,
+  "schema_version": "1.0",
+  "test_command_prefix": [
+    "/usr/bin/python3.12",
+    "-m",
+    "pytest",
+    "-q"
+  ],
+  "timeout_ms": 60000,
+  "writable_workspace": true
+}

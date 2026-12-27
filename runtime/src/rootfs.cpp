@@ -54,6 +54,9 @@ bool is_safe_inner_path(std::string_view path) noexcept {
     if (path.empty() || path.front() != '/') {
         return false;
     }
+    if (path.find('\0') != std::string_view::npos) {
+        return false;
+    }
     if (path.find_first_not_of('/') == std::string_view::npos) {
         return false;
     }
@@ -61,6 +64,10 @@ bool is_safe_inner_path(std::string_view path) noexcept {
         return false;
     }
     return true;
+}
+
+bool is_reserved_rootfs_dest(std::string_view path) noexcept {
+    return path == "/.old_root" || path.rfind("/.old_root/", 0) == 0;
 }
 
 bool join_path(const char* base, const char* rel, char* out, std::size_t out_size) noexcept {
@@ -119,7 +126,7 @@ bool mkdir_parent(const char* path, mode_t mode, int& err_out) noexcept {
 }
 
 bool create_empty_file(const char* path, mode_t mode, int& err_out) noexcept {
-    const int fd = ::open(path, O_CREAT | O_WRONLY | O_CLOEXEC, mode);
+    const int fd = ::open(path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, mode);
     if (fd < 0) {
         err_out = errno;
         return false;
@@ -184,13 +191,21 @@ bool bind_mount_entry(const char* staging_dir,
         if (!mkdir_p(dst, 0755, err_out)) {
             return false;
         }
-    } else if (S_ISREG(src_st.st_mode)) {
+    } else if (S_ISREG(src_st.st_mode) || S_ISSOCK(src_st.st_mode)) {
         struct stat dst_st{};
-        const bool dst_exists_reg = (::stat(dst, &dst_st) == 0 && S_ISREG(dst_st.st_mode));
-        if (!dst_exists_reg) {
+        const int lst = ::lstat(dst, &dst_st);
+        if (lst == 0) {
+            if (!S_ISREG(dst_st.st_mode)) {
+                err_out = ELOOP;
+                return false;
+            }
+        } else if (errno == ENOENT) {
             if (!mkdir_parent(dst, 0755, err_out) || !create_empty_file(dst, 0644, err_out)) {
                 return false;
             }
+        } else {
+            err_out = errno;
+            return false;
         }
     } else {
         err_out = EINVAL;
@@ -331,8 +346,8 @@ bool validate_rootfs_policy(const RootfsPolicy& policy,
             error = "rootfs mount source must be an absolute path: " + entry.source;
             return false;
         }
-        if (!is_safe_inner_path(entry.destination)) {
-            error = "rootfs mount destination must be a non-root absolute path without '..': " +
+        if (!is_safe_inner_path(entry.destination) || is_reserved_rootfs_dest(entry.destination)) {
+            error = "rootfs mount destination must be a non-root absolute path without '..' or '/.old_root': " +
                     entry.destination;
             return false;
         }
@@ -341,8 +356,8 @@ bool validate_rootfs_policy(const RootfsPolicy& policy,
             error = "rootfs mount source does not exist or is inaccessible: " + entry.source;
             return false;
         }
-        if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) {
-            error = "rootfs mount source must be a regular file or directory: " + entry.source;
+        if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode) && !S_ISSOCK(st.st_mode)) {
+            error = "rootfs mount source must be a regular file, directory, or socket: " + entry.source;
             return false;
         }
     }
@@ -411,6 +426,18 @@ bool apply_rootfs(const RootfsSpecRaw& spec, int& errno_out) noexcept {
         return false;
     }
 
+    // 1b. Optional minimal /run (0755, MS_NOSUID | MS_NODEV | MS_NOEXEC) mounted
+    //     BEFORE bind mounts so entries under /run (e.g. /run/safebox/egress.sock)
+    //     are not shadowed by the tmpfs.
+    if (spec.mount_run) {
+        char run_dir[kPathBufSize];
+        if (!join_path(spec.staging_dir, "run", run_dir, sizeof(run_dir)) ||
+            !mkdir_p(run_dir, 0755, errno_out) ||
+            !mount_tmpfs(run_dir, MS_NOSUID | MS_NODEV | MS_NOEXEC, 1, "0755", errno_out)) {
+            return false;
+        }
+    }
+
     // 2. Bind-mount explicitly approved runtime dependencies and workspace.
     for (std::size_t i = 0; i < spec.mount_count; ++i) {
         if (!bind_mount_entry(spec.staging_dir, spec.mounts[i], errno_out)) {
@@ -444,17 +471,7 @@ bool apply_rootfs(const RootfsSpecRaw& spec, int& errno_out) noexcept {
         }
     }
 
-    // 5. Optional minimal /run (0755, MS_NOSUID | MS_NODEV | MS_NOEXEC).
-    if (spec.mount_run) {
-        char run_dir[kPathBufSize];
-        if (!join_path(spec.staging_dir, "run", run_dir, sizeof(run_dir)) ||
-            !mkdir_p(run_dir, 0755, errno_out) ||
-            !mount_tmpfs(run_dir, MS_NOSUID | MS_NODEV | MS_NOEXEC, 1, "0755", errno_out)) {
-            return false;
-        }
-    }
-
-    // 6. Minimal /dev with null, zero, random, urandom bind mounts only.
+    // 5. Minimal /dev with null, zero, random, urandom bind mounts only.
     if (spec.mount_dev) {
         if (!setup_minimal_dev(spec.staging_dir, errno_out)) {
             return false;

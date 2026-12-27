@@ -320,9 +320,23 @@ bool GitRepository::inspect_working_file(const std::string& rel_path,
                                          WorkingFileInfo& info,
                                          std::string& error) const {
     info = WorkingFileInfo{};
-    if (rel_path.empty()) {
-        error = "empty working file path";
+    if (rel_path.empty() || rel_path.front() == '/' ||
+        rel_path.find('\0') != std::string::npos) {
+        error = "invalid working file path";
         return false;
+    }
+    // Reject '..' traversal segments.
+    for (std::size_t pos = 0; pos < rel_path.size();) {
+        const auto slash = rel_path.find('/', pos);
+        const std::string_view seg = (slash == std::string::npos)
+            ? std::string_view(rel_path).substr(pos)
+            : std::string_view(rel_path).substr(pos, slash - pos);
+        if (seg == "..") {
+            error = "refusing traversal segment in working file path: " + rel_path;
+            return false;
+        }
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
     }
     const std::string abs_path = root_ + "/" + rel_path;
     struct stat st{};

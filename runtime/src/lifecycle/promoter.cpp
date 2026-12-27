@@ -232,19 +232,88 @@ bool ensure_dirs_tracked(const std::string& repo_root,
     return true;
 }
 
-bool verify_target_matches_baseline(const std::string& repo_root,
+// Opens the immediate parent directory of `rel_path` relative to `repo_root_fd`
+// step-by-step with O_DIRECTORY | O_NOFOLLOW to prevent parent symlink races.
+bool open_parent_nofollow(int repo_root_fd,
+                          const std::string& rel_path,
+                          UniqueFd& parent_fd_out,
+                          std::string& base_name_out,
+                          std::string& error) {
+    UniqueFd cur(::dup(repo_root_fd));
+    if (!cur) {
+        error = std::string("dup(repo_root_fd) failed: ") + std::strerror(errno);
+        return false;
+    }
+    std::size_t pos = 0;
+    while (true) {
+        const auto slash = rel_path.find('/', pos);
+        if (slash == std::string::npos) {
+            base_name_out = rel_path.substr(pos);
+            parent_fd_out = std::move(cur);
+            return true;
+        }
+        const std::string seg = rel_path.substr(pos, slash - pos);
+        const int next_fd = ::openat(cur.get(), seg.c_str(),
+                                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next_fd < 0) {
+            error = "refusing unsafe/symlink parent directory '" + seg + "' in " +
+                    rel_path + ": " + std::strerror(errno);
+            return false;
+        }
+        cur.reset(next_fd);
+        pos = slash + 1;
+    }
+}
+
+bool read_file_at_nofollow(int parent_fd,
+                           const std::string& base_name,
+                           std::string& out,
+                           std::string& error) {
+    UniqueFd fd(::openat(parent_fd, base_name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    if (!fd) {
+        error = "openat(" + base_name + ") failed: " + std::strerror(errno);
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        error = "not a regular file: " + base_name;
+        return false;
+    }
+    out.clear();
+    std::array<char, 8192> buf{};
+    for (;;) {
+        ssize_t n = ::read(fd.get(), buf.data(), buf.size());
+        if (n > 0) {
+            out.append(buf.data(), static_cast<std::size_t>(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            error = "read(" + base_name + ") failed: " + std::strerror(errno);
+            return false;
+        }
+        break;
+    }
+    return true;
+}
+
+bool verify_target_matches_baseline(int repo_root_fd,
                                     const std::string& rel_path,
                                     const std::string& expected_oid,
                                     const std::string& expected_mode,
                                     std::size_t oid_len,
                                     std::string& error) {
-    const std::string full = repo_root + "/" + rel_path;
+    UniqueFd parent_fd;
+    std::string base_name;
+    if (!open_parent_nofollow(repo_root_fd, rel_path, parent_fd, base_name, error)) {
+        return false;
+    }
     struct stat st{};
-    if (::lstat(full.c_str(), &st) != 0) {
+    if (::fstatat(parent_fd.get(), base_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
         if (errno == ENOENT) {
             error = "conflict: expected baseline file is missing in target repo: " + rel_path;
         } else {
-            error = "lstat(" + full + ") failed: " + std::strerror(errno);
+            error = "fstatat(" + rel_path + ") failed: " + std::strerror(errno);
         }
         return false;
     }
@@ -256,12 +325,17 @@ bool verify_target_matches_baseline(const std::string& repo_root,
     }
     std::string actual_oid;
     if (actual_symlink) {
-        std::string target;
-        if (!read_symlink_exact(full, target, error)) return false;
+        std::vector<char> buf(4096);
+        const ssize_t n = ::readlinkat(parent_fd.get(), base_name.c_str(), buf.data(), buf.size());
+        if (n < 0 || static_cast<std::size_t>(n) >= buf.size()) {
+            error = "readlinkat(" + rel_path + ") failed";
+            return false;
+        }
+        const std::string target(buf.data(), static_cast<std::size_t>(n));
         if (!compute_git_blob_oid(target, oid_len, actual_oid, error)) return false;
     } else if (S_ISREG(st.st_mode)) {
         std::string content;
-        if (!read_file_nofollow(full, content, error)) return false;
+        if (!read_file_at_nofollow(parent_fd.get(), base_name, content, error)) return false;
         if (!compute_git_blob_oid(content, oid_len, actual_oid, error)) return false;
         const std::string actual_mode = ((st.st_mode & 0111) != 0) ? "100755" : "100644";
         if (!expected_mode.empty() && actual_mode != expected_mode) {
@@ -342,6 +416,7 @@ PromoteResult promote_candidate(const PromoteOptions& options) {
     const std::string baseline_oid = get_str(manifest, "baseline_oid");
     const std::string candidate_id = get_str(manifest, "candidate_id");
     const std::string policy_id = get_str(manifest, "policy_id");
+    const std::string policy_sha256 = get_str(manifest, "policy_sha256");
     const std::string run_status = get_str(manifest, "run_status");
     out.run_id = run_id;
     out.baseline_oid = baseline_oid;
@@ -367,6 +442,7 @@ PromoteResult promote_candidate(const PromoteOptions& options) {
         app.baseline_oid != baseline_oid ||
         app.candidate_id != candidate_id ||
         app.policy_id != policy_id ||
+        (!policy_sha256.empty() && app.policy_sha256 != policy_sha256) ||
         app.manifest_sha256 != manifest_sha256) {
         return fail(FailureState::ApprovalRejected,
                     "approval record does not match evidence manifest identity/digest",
@@ -480,6 +556,12 @@ PromoteResult promote_candidate(const PromoteOptions& options) {
                         ") does not match verified baseline (" + baseline_oid + ")");
     }
 
+    UniqueFd repo_root_fd(::open(repo.root().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!repo_root_fd) {
+        return fail(FailureState::PromotionFailure,
+                    "target repository root cannot be opened safely: " + std::string(std::strerror(errno)));
+    }
+
     const std::size_t oid_len = baseline_oid.size();
     for (const auto& op : ops) {
         if (op.type == "added") {
@@ -490,7 +572,7 @@ PromoteResult promote_candidate(const PromoteOptions& options) {
                             "conflict: file already exists in target repo: " + op.path);
             }
         } else if (op.type == "renamed") {
-            if (!verify_target_matches_baseline(repo.root(), op.old_path,
+            if (!verify_target_matches_baseline(repo_root_fd.get(), op.old_path,
                                                 op.baseline_oid, op.baseline_mode, oid_len, err)) {
                 return fail(FailureState::PromotionConflict, err);
             }
@@ -508,7 +590,7 @@ PromoteResult promote_candidate(const PromoteOptions& options) {
                             "conflict: copy destination already exists: " + op.path);
             }
         } else {
-            if (!verify_target_matches_baseline(repo.root(), op.path,
+            if (!verify_target_matches_baseline(repo_root_fd.get(), op.path,
                                                 op.baseline_oid, op.baseline_mode, oid_len, err)) {
                 return fail(FailureState::PromotionConflict, err);
             }

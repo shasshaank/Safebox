@@ -56,10 +56,13 @@ target_compile_options(safebox_analysis PRIVATE
 )
 
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+find_package(Threads REQUIRED)
 
 add_library(safebox_evidence STATIC
     src/util/json.cpp
     src/evidence/crypto.cpp
+    src/policy/policy.cpp
+    src/net/egress_proxy.cpp
     src/execution/test_runner.cpp
     src/evidence/evidence_builder.cpp
     src/evidence/evidence_serializer.cpp
@@ -71,6 +74,7 @@ target_include_directories(safebox_evidence PUBLIC
 target_link_libraries(safebox_evidence PUBLIC
     safebox_analysis
     OpenSSL::Crypto
+    Threads::Threads
 )
 target_compile_options(safebox_evidence PRIVATE
     -Wall
@@ -104,6 +108,18 @@ add_executable(safebox
 )
 target_link_libraries(safebox PRIVATE safebox_lifecycle)
 target_compile_options(safebox PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Wconversion
+    -Wshadow
+)
+
+add_executable(safebox_fuzz
+    src/fuzz/safebox_fuzz.cpp
+)
+target_link_libraries(safebox_fuzz PRIVATE safebox_lifecycle)
+target_compile_options(safebox_fuzz PRIVATE
     -Wall
     -Wextra
     -Wpedantic
