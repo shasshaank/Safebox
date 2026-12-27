@@ -34,3 +34,35 @@ target_compile_options(safebox-run PRIVATE
     -Wconversion
     -Wshadow
 )
+
+add_library(safebox_analysis STATIC
+    src/git/repository.cpp
+    src/git/change_set.cpp
+    src/analysis/dependency_graph.cpp
+    src/analysis/impact_analyzer.cpp
+    src/provenance/test_provenance.cpp
+    src/provenance/verification_plan.cpp
+)
+target_include_directories(safebox_analysis PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(safebox_analysis PUBLIC safebox_runtime)
+target_compile_options(safebox_analysis PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Wconversion
+    -Wshadow
+)
+
+add_executable(safebox
+    src/safebox_cli.cpp
+)
+target_link_libraries(safebox PRIVATE safebox_analysis)
+target_compile_options(safebox PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Wconversion
+    -Wshadow
+)

@@ -1,0 +1,312 @@
+#include "safebox/analysis/dependency_graph.hpp"
+#include "safebox/analysis/impact_analyzer.hpp"
+#include "safebox/git/change_set.hpp"
+#include "safebox/git/repository.hpp"
+#include "safebox/provenance/test_provenance.hpp"
+#include "safebox/provenance/verification_plan.hpp"
+
+#include <cstdio>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+std::string json_escape(std::string_view input) {
+    std::string out;
+    out.reserve(input.size() + 8);
+    for (unsigned char c : input) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[7];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+void write_str_array(std::ostream& os, const std::vector<std::string>& items) {
+    os << "[";
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) os << ", ";
+        os << "\"" << json_escape(items[i]) << "\"";
+    }
+    os << "]";
+}
+
+void write_planned_tests(std::ostream& os,
+                         const std::vector<safebox::provenance::PlannedTestItem>& items) {
+    os << "[";
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) os << ", ";
+        const auto& t = items[i];
+        os << "{\"path\": \"" << json_escape(t.path)
+           << "\", \"baseline_path\": \"" << json_escape(t.baseline_path)
+           << "\", \"provenance\": \"" << safebox::provenance::provenance_status_name(t.provenance)
+           << "\", \"content_changed\": " << (t.content_changed ? "true" : "false")
+           << ", \"independent\": " << (t.independent ? "true" : "false")
+           << ", \"reason\": \"" << json_escape(t.reason) << "\"}";
+    }
+    os << "]";
+}
+
+void write_edges(std::ostream& os, const std::vector<safebox::analysis::DependencyEdge>& edges) {
+    os << "[";
+    for (std::size_t i = 0; i < edges.size(); ++i) {
+        if (i > 0) os << ", ";
+        const auto& e = edges[i];
+        os << "{\"source\": \"" << json_escape(e.source)
+           << "\", \"target\": \"" << json_escape(e.target)
+           << "\", \"type\": \"" << safebox::analysis::dep_type_name(e.type)
+           << "\", \"confidence\": \"" << safebox::analysis::dep_confidence_name(e.confidence)
+           << "\", \"raw_specifier\": \"" << json_escape(e.raw_specifier)
+           << "\", \"line\": " << e.line << "}";
+    }
+    os << "]";
+}
+
+void write_incomplete(std::ostream& os,
+                      const std::vector<safebox::analysis::IncompleteAnalysisItem>& items) {
+    os << "[";
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) os << ", ";
+        const auto& it = items[i];
+        os << "{\"path\": \"" << json_escape(it.path)
+           << "\", \"language\": \"" << json_escape(it.language)
+           << "\", \"reason\": \"" << json_escape(it.reason) << "\"}";
+    }
+    os << "]";
+}
+
+void print_json(const safebox::git::ChangeSet& cs,
+                const safebox::analysis::DependencyGraph& graph,
+                const safebox::analysis::ImpactReport& impact,
+                const safebox::provenance::ProvenanceReport& prov,
+                const safebox::provenance::VerificationPlan& plan) {
+    std::cout << "{\n"
+              << "  \"repo_root\": \"" << json_escape(cs.repo_root) << "\",\n"
+              << "  \"head_oid\": \"" << json_escape(cs.head_oid) << "\",\n"
+              << "  \"baseline_ref\": \"" << json_escape(cs.baseline_ref) << "\",\n"
+              << "  \"baseline_oid\": \"" << json_escape(cs.baseline_oid) << "\",\n"
+              << "  \"change_set\": [\n";
+    for (std::size_t i = 0; i < cs.changes.size(); ++i) {
+        const auto& ch = cs.changes[i];
+        std::cout << "    {\"path\": \"" << json_escape(ch.path)
+                  << "\", \"old_path\": \"" << json_escape(ch.old_path)
+                  << "\", \"type\": \"" << safebox::git::change_type_name(ch.type)
+                  << "\", \"baseline_oid\": \"" << json_escape(ch.baseline_oid)
+                  << "\", \"candidate_oid\": \"" << json_escape(ch.candidate_oid)
+                  << "\", \"baseline_mode\": \"" << json_escape(ch.baseline_mode)
+                  << "\", \"candidate_mode\": \"" << json_escape(ch.candidate_mode)
+                  << "\", \"mode_changed\": " << (ch.mode_changed ? "true" : "false")
+                  << ", \"staged\": " << (ch.staged ? "true" : "false")
+                  << ", \"unstaged\": " << (ch.unstaged ? "true" : "false")
+                  << ", \"untracked\": " << (ch.untracked ? "true" : "false")
+                  << ", \"is_binary\": " << (ch.is_binary ? "true" : "false")
+                  << ", \"is_symlink\": " << (ch.is_symlink ? "true" : "false")
+                  << ", \"additions\": " << ch.additions
+                  << ", \"deletions\": " << ch.deletions
+                  << ", \"rename_score\": " << ch.rename_score << "}"
+                  << (i + 1 < cs.changes.size() ? "," : "") << "\n";
+    }
+    std::cout << "  ],\n"
+              << "  \"dependency_graph\": {\n"
+              << "    \"node_count\": " << graph.nodes.size() << ",\n"
+              << "    \"edges\": ";
+    write_edges(std::cout, graph.edges);
+    std::cout << "\n  },\n"
+              << "  \"impact\": {\n"
+              << "    \"analysis_complete\": " << (impact.analysis_complete ? "true" : "false") << ",\n"
+              << "    \"directly_changed\": ";
+    write_str_array(std::cout, impact.directly_changed);
+    std::cout << ",\n    \"directly_affected\": ";
+    write_str_array(std::cout, impact.directly_affected);
+    std::cout << ",\n    \"transitively_affected\": ";
+    write_str_array(std::cout, impact.transitively_affected);
+    std::cout << ",\n    \"affected_tests\": ";
+    write_str_array(std::cout, impact.affected_tests);
+    std::cout << ",\n    \"config_changes\": ";
+    write_str_array(std::cout, impact.config_changes);
+    std::cout << ",\n    \"unresolved_dependencies\": ";
+    write_edges(std::cout, impact.unresolved_dependencies);
+    std::cout << ",\n    \"incomplete_analysis\": ";
+    write_incomplete(std::cout, impact.incomplete_analysis);
+    std::cout << ",\n    \"uncertainty_notes\": ";
+    write_str_array(std::cout, impact.uncertainty_notes);
+    std::cout << "\n  },\n"
+              << "  \"test_provenance\": [\n";
+    for (std::size_t i = 0; i < prov.entries.size(); ++i) {
+        const auto& e = prov.entries[i];
+        std::cout << "    {\"path\": \"" << json_escape(e.path)
+                  << "\", \"baseline_path\": \"" << json_escape(e.baseline_path)
+                  << "\", \"status\": \"" << safebox::provenance::provenance_status_name(e.status)
+                  << "\", \"baseline_oid\": \"" << json_escape(e.baseline_oid)
+                  << "\", \"candidate_oid\": \"" << json_escape(e.candidate_oid)
+                  << "\", \"content_changed\": " << (e.content_changed ? "true" : "false")
+                  << ", \"staged\": " << (e.staged ? "true" : "false")
+                  << ", \"unstaged\": " << (e.unstaged ? "true" : "false")
+                  << ", \"untracked\": " << (e.untracked ? "true" : "false")
+                  << ", \"independent\": " << (e.independent ? "true" : "false")
+                  << ", \"trust_note\": \"" << json_escape(e.trust_note) << "\"}"
+                  << (i + 1 < prov.entries.size() ? "," : "") << "\n";
+    }
+    std::cout << "  ],\n"
+              << "  \"verification_plan\": {\n"
+              << "    \"empty\": " << (plan.empty ? "true" : "false") << ",\n"
+              << "    \"analysis_complete\": " << (plan.analysis_complete ? "true" : "false") << ",\n"
+              << "    \"tests_executed\": false,\n"
+              << "    \"changed_components\": ";
+    write_str_array(std::cout, plan.changed_components);
+    std::cout << ",\n    \"affected_components\": ";
+    write_str_array(std::cout, plan.affected_components);
+    std::cout << ",\n    \"recommended_baseline_tests\": ";
+    write_planned_tests(std::cout, plan.recommended_baseline_tests);
+    std::cout << ",\n    \"candidate_added_tests\": ";
+    write_planned_tests(std::cout, plan.candidate_added_tests);
+    std::cout << ",\n    \"candidate_modified_tests\": ";
+    write_planned_tests(std::cout, plan.candidate_modified_tests);
+    std::cout << ",\n    \"deleted_tests\": ";
+    write_planned_tests(std::cout, plan.deleted_tests);
+    std::cout << ",\n    \"renamed_tests\": ";
+    write_planned_tests(std::cout, plan.renamed_tests);
+    std::cout << ",\n    \"unknown_provenance_tests\": ";
+    write_planned_tests(std::cout, plan.unknown_provenance_tests);
+    std::cout << ",\n    \"suggested_additional_tests\": ";
+    write_str_array(std::cout, plan.suggested_additional_tests);
+    std::cout << ",\n    \"unresolved_dependencies\": ";
+    write_edges(std::cout, plan.unresolved_dependencies);
+    std::cout << ",\n    \"incomplete_analysis\": ";
+    write_incomplete(std::cout, plan.incomplete_analysis);
+    std::cout << ",\n    \"uncertainty_warnings\": ";
+    write_str_array(std::cout, plan.uncertainty_warnings);
+    std::cout << "\n  }\n"
+              << "}\n";
+}
+
+void print_text(const safebox::git::ChangeSet& cs,
+                const safebox::provenance::VerificationPlan& plan) {
+    std::cout << "SafeBox Analysis (read-only; no tests executed)\n"
+              << "Repository: " << cs.repo_root << "\n"
+              << "Baseline:   " << cs.baseline_ref << " (" << cs.baseline_oid << ")\n"
+              << "HEAD:       " << (cs.head_oid.empty() ? "<unborn>" : cs.head_oid) << "\n"
+              << "Changes:    " << cs.changes.size() << "\n";
+    for (const auto& ch : cs.changes) {
+        std::cout << "  - [" << safebox::git::change_type_name(ch.type) << "] " << ch.path;
+        if (!ch.old_path.empty()) std::cout << " (from " << ch.old_path << ")";
+        if (ch.staged) std::cout << " [staged]";
+        if (ch.unstaged) std::cout << " [unstaged]";
+        if (ch.untracked) std::cout << " [untracked]";
+        if (ch.is_binary) std::cout << " [binary]";
+        std::cout << "\n";
+    }
+    std::cout << "Verification Plan (" << (plan.empty ? "empty" : "populated")
+              << ", analysis_complete=" << (plan.analysis_complete ? "true" : "false") << "):\n";
+    auto dump_section = [](const char* title,
+                           const std::vector<safebox::provenance::PlannedTestItem>& items) {
+        if (items.empty()) return;
+        std::cout << "  " << title << ":\n";
+        for (const auto& item : items) {
+            std::cout << "    * " << item.path << " — " << item.reason << "\n";
+        }
+    };
+    dump_section("Recommended unchanged baseline tests", plan.recommended_baseline_tests);
+    dump_section("Candidate-added tests (not independent)", plan.candidate_added_tests);
+    dump_section("Candidate-modified tests (NOT independent)", plan.candidate_modified_tests);
+    dump_section("Deleted baseline tests", plan.deleted_tests);
+    dump_section("Renamed tests", plan.renamed_tests);
+    dump_section("Unknown provenance tests", plan.unknown_provenance_tests);
+    if (!plan.uncertainty_warnings.empty()) {
+        std::cout << "  Warnings:\n";
+        for (const auto& w : plan.uncertainty_warnings) {
+            std::cout << "    ! " << w << "\n";
+        }
+    }
+}
+
+void print_usage(const char* prog) {
+    std::cerr << "Usage: " << prog
+              << " analyze --repo PATH [--base REF] [--format json|text] [--test-pattern GLOB]...\n";
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    if (argc < 2 || std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h") {
+        print_usage(argv[0]);
+        return argc < 2 ? 2 : 0;
+    }
+    if (std::string_view(argv[1]) != "analyze") {
+        std::cerr << "Unknown command: " << argv[1] << "\n";
+        print_usage(argv[0]);
+        return 2;
+    }
+
+    std::string repo_path = ".";
+    std::string base_ref = "HEAD";
+    std::string format = "json";
+    std::vector<std::string> test_patterns;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--repo" && i + 1 < argc) {
+            repo_path = argv[++i];
+        } else if (arg == "--base" && i + 1 < argc) {
+            base_ref = argv[++i];
+        } else if (arg == "--format" && i + 1 < argc) {
+            format = argv[++i];
+        } else if (arg == "--test-pattern" && i + 1 < argc) {
+            test_patterns.emplace_back(argv[++i]);
+        } else {
+            std::cerr << "Unknown or incomplete option: " << arg << "\n";
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+
+    if (format != "json" && format != "text") {
+        std::cerr << "Invalid --format value (expected json or text): " << format << "\n";
+        return 2;
+    }
+
+    safebox::git::GitRepository repo;
+    std::string error;
+    if (!safebox::git::GitRepository::open(repo_path, repo, error)) {
+        std::cerr << "Error: " << error << "\n";
+        return 1;
+    }
+
+    safebox::git::ChangeSet cs;
+    if (!safebox::git::detect_change_set(repo, base_ref, cs, error)) {
+        std::cerr << "Error: " << error << "\n";
+        return 1;
+    }
+
+    const auto graph = safebox::analysis::build_dependency_graph(
+        cs.repo_root, cs.working_files, test_patterns);
+    const auto impact = safebox::analysis::analyze_impact(cs, graph);
+
+    safebox::provenance::ProvenanceConfig pcfg;
+    pcfg.test_patterns = test_patterns;
+    const auto prov = safebox::provenance::classify_test_provenance(cs, pcfg);
+    const auto plan = safebox::provenance::build_verification_plan(cs, impact, prov);
+
+    if (format == "json") {
+        print_json(cs, graph, impact, prov, plan);
+    } else {
+        print_text(cs, plan);
+    }
+    return 0;
+}
