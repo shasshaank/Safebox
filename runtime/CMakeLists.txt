@@ -115,6 +115,14 @@ target_compile_options(safebox PRIVATE
     -Wshadow
 )
 
+option(SAFEBOX_ENABLE_FUZZING "Build Clang libFuzzer targets with ASan/UBSan" OFF)
+option(SAFEBOX_ENABLE_SANITIZERS "Build targets with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+
+if(SAFEBOX_ENABLE_SANITIZERS AND NOT SAFEBOX_ENABLE_FUZZING)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
 add_executable(safebox_fuzz
     src/fuzz/safebox_fuzz.cpp
 )
@@ -126,3 +134,22 @@ target_compile_options(safebox_fuzz PRIVATE
     -Wconversion
     -Wshadow
 )
+
+foreach(fuzz_target safebox_fuzz_parser safebox_fuzz_paths safebox_fuzz_evidence)
+    add_executable(${fuzz_target}
+        src/fuzz/${fuzz_target}.cpp
+    )
+    target_link_libraries(${fuzz_target} PRIVATE safebox_lifecycle)
+    target_compile_options(${fuzz_target} PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Wconversion
+        -Wshadow
+    )
+    if(SAFEBOX_ENABLE_FUZZING)
+        target_compile_definitions(${fuzz_target} PRIVATE SAFEBOX_LIBFUZZER=1)
+        target_compile_options(${fuzz_target} PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+        target_link_options(${fuzz_target} PRIVATE -fsanitize=fuzzer,address,undefined)
+    endif()
+endforeach()

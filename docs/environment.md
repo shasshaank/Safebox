@@ -20,6 +20,8 @@ runtime.
 | Project Python | Python 3.12.16 (in `.venv/bin/python`) | Verified |
 | System Python | Python 3.9.25 (`/usr/bin/python3`) | Verified (do not assume system Python is 3.12) |
 | Test Runner | pytest 9.2.0 (in `.venv/bin/pytest`) | Verified |
+| Sanitizers | GCC 11.5 `-fsanitize=address,undefined` compiles cleanly; runtime RPMs (`libasan`, `libubsan`) not installed | `/usr/lib64/libasan.so.6.0.0` missing on host; install `libasan libubsan` to link `-DSAFEBOX_ENABLE_SANITIZERS=ON` |
+| Clang / libFuzzer | Not installed on host | `-DSAFEBOX_ENABLE_FUZZING=ON` ready for hosts with `clang++` + libFuzzer |
 | Kernel Headers | `linux/landlock.h`, `linux/seccomp.h`, `linux/audit.h`, `linux/filter.h`, `sched.h`, `sys/mount.h`, `sys/prctl.h` | Verified present under `/usr/include` |
 
 ## Isolation Feature Matrix

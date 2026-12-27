@@ -62,10 +62,28 @@ Untrusted (inside the candidate sandbox):
   - `safebox policy template <strict-offline|local-development|remote-agent|test-verification>`
 - Starting templates live in `examples/policies/`.
 
-## 5. Known Limitations
+## 5. Race-Resistant Promotion Transaction
+
+`promote_candidate()` follows a 9-step transaction anchored exclusively to an already-open `repo_root_fd` (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`):
+
+1. Validate evidence bundle, optional/required Ed25519 signature, manifest SHA-256, and approval bindings (`run_id`, `baseline_oid`, `candidate_id`, `policy_id`, `policy_sha256`, `manifest_sha256`).
+2. Open and anchor `repo_root_fd` (and `ev_dir_fd` for evidence reads).
+3. Verify target repository `HEAD == baseline_oid`.
+4. Validate every affected path via step-by-step `openat(O_DIRECTORY | O_NOFOLLOW)` + `fstatat(..., AT_SYMLINK_NOFOLLOW)` (rejects symlinked parents, escaping symlinks, conflicts, and non-regular/non-symlink special files).
+5. Capture trusted backups storing anchored `(parent_fd, base_name, dev, ino, mode, bytes/target)`.
+6. Immediately revalidate `(dev, ino)` / existence against backup before mutating each path; apply via `openat(O_CREAT | O_EXCL | O_NOFOLLOW)` + `fchmod` + `renameat` / `symlinkat` + `renameat` / `unlinkat` / `mkdirat`.
+7. Post-apply verify every affected path via `repo_root_fd` (exact SHA-256 content, symlink target, POSIX mode, or `ENOENT` for deletions/old rename paths).
+8. Finalize `lifecycle_state.json` → `promoted`.
+9. On any error, roll back using the anchored `(parent_fd, base_name)` backups and remove newly created files/directories via `unlinkat(..., AT_REMOVEDIR)`.
+
+> **Crash-consistency limitation:** POSIX does not provide a single atomic kernel transaction across multiple files. SafeBox minimizes TOCTOU windows and rolls back cleanly on in-process errors, but a sudden kernel panic or `SIGKILL` mid-apply can leave partial updates (mitigated by keeping backups in memory/temp state and preserving unrelated user files).
+
+## 6. Known Limitations
 
 - No VM/hypervisor isolation (shared Linux kernel).
 - `cpu` cgroup controller is not delegated rootlessly on the current RHEL 9 host (`DelegateControllers=memory pids`); CPU time falls back to `RLIMIT_CPU`.
 - No TLS payload inspection in `EgressProxy`.
 - `promote` caps embedded payloads at 8 MiB/file (32 MiB total) and refuses non-fast-forward HEAD drift, conflicting local edits, and escaping symlinks rather than auto-merging.
 - Candidate-authored tests are executed if enabled, but never counted as independent verification.
+- Multi-file promotion is race-resistant and rollback-capable on errors, not crash-atomic against power loss/`SIGKILL`.
+- Extended Clang libFuzzer fuzzing requires `clang++` (not installed on default RHEL 9 host); GCC ASan/UBSan builds and corpus runs are verified locally.
