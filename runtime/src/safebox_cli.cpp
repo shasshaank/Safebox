@@ -1,5 +1,9 @@
 #include "safebox/analysis/dependency_graph.hpp"
 #include "safebox/analysis/impact_analyzer.hpp"
+#include "safebox/evidence/evidence_builder.hpp"
+#include "safebox/evidence/evidence_serializer.hpp"
+#include "safebox/evidence/evidence_verifier.hpp"
+#include "safebox/execution/test_runner.hpp"
 #include "safebox/git/change_set.hpp"
 #include "safebox/git/repository.hpp"
 #include "safebox/provenance/test_provenance.hpp"
@@ -237,8 +241,162 @@ void print_text(const safebox::git::ChangeSet& cs,
 }
 
 void print_usage(const char* prog) {
-    std::cerr << "Usage: " << prog
-              << " analyze --repo PATH [--base REF] [--format json|text] [--test-pattern GLOB]...\n";
+    std::cerr << "Usage:\n"
+              << "  " << prog << " analyze --repo PATH [--base REF] [--format json|text] [--test-pattern GLOB]...\n"
+              << "  " << prog << " verify --repo PATH [--base REF] --policy FILE --evidence-dir DIR [--signing-key PEM] [--test-pattern GLOB]...\n"
+              << "  " << prog << " verify-evidence DIR [--public-key PEM]\n";
+}
+
+int cmd_verify(int argc, char* argv[]) {
+    std::string repo_path = ".";
+    std::string base_ref = "HEAD";
+    std::string policy_path;
+    std::string evidence_dir;
+    std::string signing_key_path;
+    std::vector<std::string> test_patterns;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--repo" && i + 1 < argc) {
+            repo_path = argv[++i];
+        } else if (arg == "--base" && i + 1 < argc) {
+            base_ref = argv[++i];
+        } else if (arg == "--policy" && i + 1 < argc) {
+            policy_path = argv[++i];
+        } else if (arg == "--evidence-dir" && i + 1 < argc) {
+            evidence_dir = argv[++i];
+        } else if (arg == "--signing-key" && i + 1 < argc) {
+            signing_key_path = argv[++i];
+        } else if (arg == "--test-pattern" && i + 1 < argc) {
+            test_patterns.emplace_back(argv[++i]);
+        } else {
+            std::cerr << "Unknown or incomplete option: " << arg << "\n";
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+
+    if (policy_path.empty() || evidence_dir.empty()) {
+        std::cerr << "Error: --policy and --evidence-dir are required\n";
+        print_usage(argv[0]);
+        return 2;
+    }
+
+    std::string error;
+    safebox::execution::ExecutionPolicy policy;
+    if (!safebox::execution::load_execution_policy(policy_path, policy, error)) {
+        std::cerr << "Error loading policy: " << error << "\n";
+        return 2;
+    }
+
+    safebox::git::GitRepository repo;
+    if (!safebox::git::GitRepository::open(repo_path, repo, error)) {
+        std::cerr << "Error: " << error << "\n";
+        return 2;
+    }
+
+    safebox::git::ChangeSet cs;
+    if (!safebox::git::detect_change_set(repo, base_ref, cs, error)) {
+        std::cerr << "Error: " << error << "\n";
+        return 2;
+    }
+
+    const auto graph = safebox::analysis::build_dependency_graph(
+        cs.repo_root, cs.working_files, test_patterns);
+    const auto impact = safebox::analysis::analyze_impact(cs, graph);
+
+    safebox::provenance::ProvenanceConfig pcfg;
+    pcfg.test_patterns = test_patterns;
+    const auto prov = safebox::provenance::classify_test_provenance(cs, pcfg);
+    const auto plan = safebox::provenance::build_verification_plan(cs, impact, prov);
+
+    safebox::execution::ExecutionSummary summary;
+    const auto results = safebox::execution::execute_verification_plan(
+        repo, plan, policy, summary, error);
+
+    const std::string run_id = safebox::evidence::generate_run_id();
+    const auto bundle = safebox::evidence::build_evidence_bundle(
+        run_id, policy.policy_id, cs, impact, prov, plan, results, summary, /*complete=*/true);
+
+    const auto write_res = safebox::evidence::write_evidence_bundle(
+        bundle, evidence_dir, signing_key_path);
+
+    std::cout << "{\n"
+              << "  \"ok\": " << (write_res.ok ? "true" : "false") << ",\n"
+              << "  \"run_id\": \"" << json_escape(run_id) << "\",\n"
+              << "  \"run_status\": \"" << json_escape(bundle.run_status) << "\",\n"
+              << "  \"bundle_complete\": " << (write_res.complete ? "true" : "false") << ",\n"
+              << "  \"security_enforcement_complete\": " << (bundle.security_enforcement_complete ? "true" : "false") << ",\n"
+              << "  \"signed\": " << (write_res.signed_ok ? "true" : "false") << ",\n"
+              << "  \"evidence_dir\": \"" << json_escape(evidence_dir) << "\",\n"
+              << "  \"manifest_path\": \"" << json_escape(write_res.manifest_path) << "\",\n"
+              << "  \"signature_path\": \"" << json_escape(write_res.signature_path) << "\",\n"
+              << "  \"manifest_sha256\": \"" << json_escape(write_res.manifest_sha256) << "\",\n"
+              << "  \"error\": \"" << json_escape(write_res.error_message) << "\",\n"
+              << "  \"summary\": {\n"
+              << "    \"total_tests\": " << summary.total << ",\n"
+              << "    \"passed_tests\": " << summary.passed << ",\n"
+              << "    \"failed_tests\": " << summary.failed << ",\n"
+              << "    \"timed_out_tests\": " << summary.timed_out << ",\n"
+              << "    \"terminated_tests\": " << summary.terminated << ",\n"
+              << "    \"skipped_tests\": " << summary.skipped << ",\n"
+              << "    \"infrastructure_errors\": " << summary.infrastructure_errors << ",\n"
+              << "    \"independent_baseline_passed\": " << summary.independent_baseline_passed << ",\n"
+              << "    \"candidate_authored_passed\": " << summary.candidate_authored_passed << ",\n"
+              << "    \"security_enforcement_failures\": " << summary.security_enforcement_failures << "\n"
+              << "  }\n"
+              << "}\n";
+
+    if (!write_res.ok) {
+        return 2;
+    }
+    if (!signing_key_path.empty() && !write_res.signed_ok) {
+        return 2;
+    }
+    if (summary.infrastructure_errors > 0) {
+        return 2;
+    }
+    if (summary.failed > 0 || summary.timed_out > 0 || summary.terminated > 0 ||
+        summary.security_enforcement_failures > 0) {
+        return 1;
+    }
+    return 0;
+}
+
+int cmd_verify_evidence(int argc, char* argv[]) {
+    if (argc < 3) {
+        print_usage(argv[0]);
+        return 2;
+    }
+    std::string evidence_dir = argv[2];
+    std::string public_key_path;
+    for (int i = 3; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--public-key" && i + 1 < argc) {
+            public_key_path = argv[++i];
+        } else {
+            std::cerr << "Unknown or incomplete option: " << arg << "\n";
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+
+    const auto res = safebox::evidence::verify_evidence_bundle(evidence_dir, public_key_path);
+    std::cout << "{\n"
+              << "  \"ok\": " << (res.ok ? "true" : "false") << ",\n"
+              << "  \"manifest_valid\": " << (res.manifest_valid ? "true" : "false") << ",\n"
+              << "  \"schema_supported\": " << (res.schema_supported ? "true" : "false") << ",\n"
+              << "  \"schema_version\": \"" << json_escape(res.schema_version) << "\",\n"
+              << "  \"bundle_complete\": " << (res.bundle_complete ? "true" : "false") << ",\n"
+              << "  \"artifacts_valid\": " << (res.artifacts_valid ? "true" : "false") << ",\n"
+              << "  \"signature_status\": \"" << json_escape(res.signature_status) << "\",\n"
+              << "  \"run_id\": \"" << json_escape(res.run_id) << "\",\n"
+              << "  \"run_status\": \"" << json_escape(res.run_status) << "\",\n"
+              << "  \"trust_disclaimer\": \"" << json_escape(res.trust_disclaimer) << "\",\n"
+              << "  \"errors\": ";
+    write_str_array(std::cout, res.errors);
+    std::cout << "\n}\n";
+    return res.ok ? 0 : 1;
 }
 
 }  // namespace
@@ -248,8 +406,15 @@ int main(int argc, char* argv[]) {
         print_usage(argv[0]);
         return argc < 2 ? 2 : 0;
     }
-    if (std::string_view(argv[1]) != "analyze") {
-        std::cerr << "Unknown command: " << argv[1] << "\n";
+    const std::string_view cmd = argv[1];
+    if (cmd == "verify") {
+        return cmd_verify(argc, argv);
+    }
+    if (cmd == "verify-evidence") {
+        return cmd_verify_evidence(argc, argv);
+    }
+    if (cmd != "analyze") {
+        std::cerr << "Unknown command: " << cmd << "\n";
         print_usage(argv[0]);
         return 2;
     }

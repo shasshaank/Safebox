@@ -55,10 +55,35 @@ target_compile_options(safebox_analysis PRIVATE
     -Wshadow
 )
 
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+
+add_library(safebox_evidence STATIC
+    src/util/json.cpp
+    src/evidence/crypto.cpp
+    src/execution/test_runner.cpp
+    src/evidence/evidence_builder.cpp
+    src/evidence/evidence_serializer.cpp
+    src/evidence/evidence_verifier.cpp
+)
+target_include_directories(safebox_evidence PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(safebox_evidence PUBLIC
+    safebox_analysis
+    OpenSSL::Crypto
+)
+target_compile_options(safebox_evidence PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Wconversion
+    -Wshadow
+)
+
 add_executable(safebox
     src/safebox_cli.cpp
 )
-target_link_libraries(safebox PRIVATE safebox_analysis)
+target_link_libraries(safebox PRIVATE safebox_evidence)
 target_compile_options(safebox PRIVATE
     -Wall
     -Wextra

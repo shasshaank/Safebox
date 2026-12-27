@@ -185,8 +185,12 @@ bool bind_mount_entry(const char* staging_dir,
             return false;
         }
     } else if (S_ISREG(src_st.st_mode)) {
-        if (!mkdir_parent(dst, 0755, err_out) || !create_empty_file(dst, 0644, err_out)) {
-            return false;
+        struct stat dst_st{};
+        const bool dst_exists_reg = (::stat(dst, &dst_st) == 0 && S_ISREG(dst_st.st_mode));
+        if (!dst_exists_reg) {
+            if (!mkdir_parent(dst, 0755, err_out) || !create_empty_file(dst, 0644, err_out)) {
+                return false;
+            }
         }
     } else {
         err_out = EINVAL;
