@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-corpus-ubuntu:
+    name: Build & Deterministic Checks (Ubuntu LTS)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ libssl-dev python3 python3-venv python3-pip git openssl
+
+      - name: Configure & build Release (strict warnings)
+        run: |
+          cmake -S runtime -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+
+      - name: Run deterministic fuzz corpus
+        run: |
+          ./build/safebox_fuzz
+          ./build/safebox_fuzz_parser tests/fuzz/corpus/json
+          ./build/safebox_fuzz_paths tests/fuzz/corpus/paths
+          ./build/safebox_fuzz_evidence tests/fuzz/corpus/evidence
+
+      - name: Install Python SDK in clean virtualenv and run pure tests
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -e ".[dev]"
+          .venv/bin/safebox-py version
+          .venv/bin/pytest -v tests/integration/test_policy.py -k "not bound_in_manifest"
+          .venv/bin/pytest -v tests/integration/test_fuzzing.py
+          .venv/bin/pytest -v tests/integration/test_git_changes.py
+          .venv/bin/pytest -v tests/integration/test_impact_analysis.py
+          .venv/bin/pytest -v tests/integration/test_provenance_and_plan.py
+
+      - name: Check kernel namespace capability on runner
+        id: ns_probe
+        continue-on-error: true
+        run: |
+          ./build/safebox-run --user-ns --mount-ns --pid-ns --net-ns -- /bin/true
+
+      - name: Run full isolation integration suite (if runner supports rootless namespaces)
+        if: steps.ns_probe.outcome == 'success'
+        run: |
+          .venv/bin/pytest -v tests/integration/
+
+      - name: Report restricted runner limitation honestly
+        if: steps.ns_probe.outcome != 'success'
+        run: |
+          echo "::warning::This GitHub-hosted runner blocked rootless namespace creation; full isolation tests MUST run on a self-hosted RHEL 9 runner."
+
+  rhel9-self-hosted:
+    name: Full Isolation Suite (RHEL 9 self-hosted)
+    # Opt-in for repositories configured with a self-hosted RHEL 9 runner labeled [self-hosted, rhel9].
+    if: vars.SAFEBOX_ENABLE_SELF_HOSTED_RHEL9 == 'true'
+    runs-on: [self-hosted, rhel9]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Release
+        run: |
+          cmake -S runtime -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+      - name: Run complete integration suite
+        run: |
+          .venv/bin/pytest -v tests/integration/

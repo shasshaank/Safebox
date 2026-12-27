@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "safebox-sdk"
+version = "0.1.0"
+description = "Python orchestration SDK and egress proxy bridge for the SafeBox Linux sandbox runtime."
+readme = "README.md"
+requires-python = ">=3.10"
+# Zero mandatory runtime dependencies; the native C++20 `safebox` binary is authoritative.
+dependencies = []
+keywords = ["sandbox", "linux", "namespaces", "landlock", "seccomp", "ai-agents", "verification"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+safebox-py = "safebox.cli:main"
+
+[project.urls]
+Repository = "https://github.com/shasshaank/Safebox"
+Issues = "https://github.com/shasshaank/Safebox/issues"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["safebox*"]
+
+[tool.setuptools.package-data]
+safebox = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/integration"]

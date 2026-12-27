@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 from typing import Any, Sequence
 
@@ -40,16 +41,52 @@ def _redact(text: str, secrets: Sequence[str]) -> str:
     return out
 
 
+def resolve_native_binary(binary: str | Path | None = None) -> str:
+    """Resolve the authoritative native `safebox` binary without downloading anything.
+
+    Search order when `binary` is omitted:
+      1. `SAFEBOX_BINARY` environment variable
+      2. `safebox` on `PATH`
+      3. `./build/safebox` relative to current working directory
+    """
+    if binary is not None:
+        candidate = str(binary)
+        if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+            raise BinaryNotFoundError(
+                f"SafeBox binary not found or not executable: {candidate}"
+            )
+        return candidate
+
+    env_bin = os.environ.get("SAFEBOX_BINARY")
+    if env_bin:
+        if not os.path.isfile(env_bin) or not os.access(env_bin, os.X_OK):
+            raise BinaryNotFoundError(
+                f"SAFEBOX_BINARY is set but not executable: {env_bin}"
+            )
+        return env_bin
+
+    on_path = shutil.which("safebox")
+    if on_path:
+        return on_path
+
+    default_local = "./build/safebox"
+    if os.path.isfile(default_local) and os.access(default_local, os.X_OK):
+        return default_local
+
+    raise BinaryNotFoundError(
+        "SafeBox native binary not found. Build it with `cmake -S runtime -B build && cmake --build build`, "
+        "pass `SafeBox(binary=...)`, or set SAFEBOX_BINARY."
+    )
+
+
 class SafeBox:
     """Thin typed Python facade over the native `safebox` binary."""
 
-    def __init__(self, binary: str | Path = "./build/safebox", default_timeout: float = 60.0) -> None:
-        self.binary = str(binary)
-        self.default_timeout = default_timeout
+    def __init__(self, binary: str | Path | None = None, default_timeout: float = 60.0) -> None:
         if default_timeout <= 0:
             raise InvalidConfigError("default_timeout must be positive")
-        if not os.path.isfile(self.binary) or not os.access(self.binary, os.X_OK):
-            raise BinaryNotFoundError(f"SafeBox binary not found or not executable: {self.binary}")
+        self.binary = resolve_native_binary(binary)
+        self.default_timeout = default_timeout
 
     def _run(
         self,

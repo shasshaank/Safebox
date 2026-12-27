@@ -186,3 +186,28 @@ def test_promotion_rollback_cleans_up_new_files_and_restores_modified(tmp_path: 
         assert not (rodir / "fail.py").exists()
     finally:
         rodir.chmod(0o755)
+
+
+def test_snapshot_verify_approve_promote_uses_full_baseline_oid(tmp_path: Path):
+    """Regression test: git diff --raw must emit full OIDs (--no-abbrev)."""
+    repo = make_repo(tmp_path / "repo")
+    policy = write_policy(tmp_path / "policy.json")
+    ev = tmp_path / "ev"
+
+    (repo / "src" / "app.py").write_text("X = 2\n")
+    v = subprocess.run(
+        [str(SAFEBOX_CLI), "verify", "--repo", str(repo), "--base", "HEAD",
+         "--policy", str(policy), "--evidence-dir", str(ev)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert v.returncode == 0, v.stdout
+    cc = json.loads((ev / "candidate_changes.json").read_text())
+    assert len(cc["changes"][0]["baseline_oid"]) == 40
+
+    # Reset working tree to baseline, approve, and promote!
+    (repo / "src" / "app.py").write_text("X = 1\n")
+    subprocess.run([str(SAFEBOX_CLI), "approve", str(ev)], check=True, capture_output=True)
+    p = subprocess.run([str(SAFEBOX_CLI), "promote", str(ev), "--repo", str(repo)],
+                       capture_output=True, text=True, timeout=15)
+    assert p.returncode == 0, p.stdout
+    assert (repo / "src" / "app.py").read_text() == "X = 2\n"

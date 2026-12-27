@@ -1,0 +1,70 @@
+name: Sanitizers & Fuzzing
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  asan-ubsan:
+    name: ASan + UBSan Fuzz Corpus (GCC)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ libssl-dev libasan8 libubsan1 || sudo apt-get install -y --no-install-recommends cmake g++ libssl-dev
+
+      - name: Build with ASan + UBSan
+        run: |
+          cmake -S runtime -B build-asan -DSAFEBOX_ENABLE_SANITIZERS=ON -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-asan -j
+
+      - name: Run fuzz corpus under ASan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ./build-asan/safebox_fuzz
+          ./build-asan/safebox_fuzz_parser tests/fuzz/corpus/json
+          ./build-asan/safebox_fuzz_paths tests/fuzz/corpus/paths
+          ./build-asan/safebox_fuzz_evidence tests/fuzz/corpus/evidence
+
+  libfuzzer-clang:
+    name: Bounded Clang libFuzzer Campaign
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang + libFuzzer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev
+
+      - name: Build libFuzzer targets
+        run: |
+          cmake -S runtime -B build-fuzz -DCMAKE_CXX_COMPILER=clang++ -DSAFEBOX_ENABLE_FUZZING=ON -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-fuzz -j
+
+      - name: Run bounded fuzz campaign (60s per target)
+        run: |
+          mkdir -p fuzz-crashes
+          ./build-fuzz/safebox_fuzz_parser -max_total_time=60 -artifact_prefix=fuzz-crashes/parser- tests/fuzz/corpus/json
+          ./build-fuzz/safebox_fuzz_paths -max_total_time=60 -artifact_prefix=fuzz-crashes/paths- tests/fuzz/corpus/paths
+          ./build-fuzz/safebox_fuzz_evidence -max_total_time=60 -artifact_prefix=fuzz-crashes/evidence- tests/fuzz/corpus/evidence
+
+      - name: Upload any crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-artifacts
+          path: fuzz-crashes/
+          if-no-files-found: ignore

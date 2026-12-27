@@ -193,7 +193,7 @@ bool detect_change_set(const GitRepository& repo,
 
     // 1. Net diff from baseline commit -> working tree (captures staged, unstaged, combined).
     GitCommandResult net_res = repo.run_git({
-        "diff", "--raw", "-z", "--full-index", "--no-ext-diff", "--no-textconv", "-M", out.baseline_oid,
+        "diff", "--raw", "-z", "--no-abbrev", "--full-index", "--no-ext-diff", "--no-textconv", "-M", out.baseline_oid,
     });
     if (!net_res.ok) {
         error = "git diff (baseline..worktree) failed: " + net_res.error_message;
@@ -202,7 +202,7 @@ bool detect_change_set(const GitRepository& repo,
 
     // 2. Staged diff from baseline commit -> index.
     GitCommandResult staged_res = repo.run_git({
-        "diff", "--cached", "--raw", "-z", "--full-index", "--no-ext-diff", "--no-textconv", "-M", out.baseline_oid,
+        "diff", "--cached", "--raw", "-z", "--no-abbrev", "--full-index", "--no-ext-diff", "--no-textconv", "-M", out.baseline_oid,
     });
     if (!staged_res.ok) {
         error = "git diff --cached failed: " + staged_res.error_message;
@@ -211,7 +211,7 @@ bool detect_change_set(const GitRepository& repo,
 
     // 3. Unstaged diff from index -> working tree.
     GitCommandResult unstaged_res = repo.run_git({
-        "diff", "--raw", "-z", "--full-index", "--no-ext-diff", "--no-textconv", "-M",
+        "diff", "--raw", "-z", "--no-abbrev", "--full-index", "--no-ext-diff", "--no-textconv", "-M",
     });
     if (!unstaged_res.ok) {
         error = "git diff (index..worktree) failed: " + unstaged_res.error_message;
