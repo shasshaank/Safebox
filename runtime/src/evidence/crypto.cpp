@@ -104,6 +104,24 @@ bool base64_decode(const std::string& input, std::vector<unsigned char>& out) {
 
 }  // namespace
 
+std::string base64_encode_bytes(const std::string& data) {
+    if (data.empty()) return {};
+    return base64_encode(reinterpret_cast<const unsigned char*>(data.data()), data.size());
+}
+
+bool base64_decode_bytes(const std::string& input, std::string& out) {
+    if (input.empty()) {
+        out.clear();
+        return true;
+    }
+    std::vector<unsigned char> buf;
+    if (!base64_decode(input, buf)) {
+        return false;
+    }
+    out.assign(reinterpret_cast<const char*>(buf.data()), buf.size());
+    return true;
+}
+
 bool sha256_hex(const std::string& data, std::string& hex_out, std::string& error) {
     EvpMdCtxPtr ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
     if (!ctx) {

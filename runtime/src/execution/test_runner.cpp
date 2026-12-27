@@ -175,6 +175,7 @@ std::string sanitize_id(const std::string& raw) {
 }
 
 TestExecutionResult run_single_test(const git::GitRepository& repo,
+                                    const std::string& workspace_dir,
                                     const std::string& baseline_oid,
                                     const std::string& test_id,
                                     const std::string& test_path,
@@ -259,7 +260,7 @@ TestExecutionResult run_single_test(const git::GitRepository& repo,
     cfg.rootfs.mount_dev = true;
     cfg.rootfs.mounts.push_back({"/usr", "/usr", false, true, false});
     cfg.rootfs.mounts.push_back({"/etc/ld.so.cache", "/etc/ld.so.cache", false, false, false});
-    cfg.rootfs.mounts.push_back({repo.root(), "/workspace", policy.writable_workspace, false, false});
+    cfg.rootfs.mounts.push_back({workspace_dir, "/workspace", policy.writable_workspace, false, false});
     for (const auto& extra : policy.extra_ro_mounts) {
         cfg.rootfs.mounts.push_back({extra.source, extra.destination, false, extra.allow_exec, false});
     }
@@ -539,7 +540,8 @@ bool load_execution_policy(const std::string& path, ExecutionPolicy& out, std::s
 }
 
 std::vector<TestExecutionResult> execute_verification_plan(
-    const git::GitRepository& repo,
+    const git::GitRepository& baseline_repo,
+    const std::string& workspace_dir,
     const provenance::VerificationPlan& plan,
     const ExecutionPolicy& policy,
     ExecutionSummary& summary_out,
@@ -577,7 +579,7 @@ std::vector<TestExecutionResult> execute_verification_plan(
         auto cmd = policy.test_command_prefix;
         cmd.push_back(item.path);
         record(run_single_test(
-            repo, plan.baseline_oid,
+            baseline_repo, workspace_dir, plan.baseline_oid,
             "baseline_" + sanitize_id(item.path),
             item.path,
             TestCategory::BaselineUnchanged,
@@ -593,7 +595,7 @@ std::vector<TestExecutionResult> execute_verification_plan(
             auto cmd = policy.test_command_prefix;
             cmd.push_back(item.path);
             record(run_single_test(
-                repo, plan.baseline_oid,
+                baseline_repo, workspace_dir, plan.baseline_oid,
                 "cand_mod_" + sanitize_id(item.path),
                 item.path,
                 TestCategory::CandidateModified,
@@ -610,7 +612,7 @@ std::vector<TestExecutionResult> execute_verification_plan(
             auto cmd = policy.test_command_prefix;
             cmd.push_back(item.path);
             record(run_single_test(
-                repo, plan.baseline_oid,
+                baseline_repo, workspace_dir, plan.baseline_oid,
                 "cand_add_" + sanitize_id(item.path),
                 item.path,
                 TestCategory::CandidateAdded,
@@ -624,7 +626,7 @@ std::vector<TestExecutionResult> execute_verification_plan(
     // 4. Policy-approved additional test commands.
     for (const auto& extra : policy.additional_tests) {
         record(run_single_test(
-            repo, plan.baseline_oid,
+            baseline_repo, workspace_dir, plan.baseline_oid,
             "extra_" + sanitize_id(extra.id),
             "",
             TestCategory::AdditionalApproved,
@@ -635,6 +637,15 @@ std::vector<TestExecutionResult> execute_verification_plan(
     }
 
     return results;
+}
+
+std::vector<TestExecutionResult> execute_verification_plan(
+    const git::GitRepository& repo,
+    const provenance::VerificationPlan& plan,
+    const ExecutionPolicy& policy,
+    ExecutionSummary& summary_out,
+    std::string& error) {
+    return execute_verification_plan(repo, repo.root(), plan, policy, summary_out, error);
 }
 
 }  // namespace safebox::execution

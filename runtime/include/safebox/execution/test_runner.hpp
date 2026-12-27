@@ -17,8 +17,19 @@ bool load_execution_policy(const std::string& path,
 
 // Executes planned and policy-approved tests inside the full isolated SafeBox
 // runtime. For baseline_unchanged tests, reads the immutable Git blob via
-// `git show <baseline_oid>:<path>` and bind-mounts it read-only over
-// `/workspace/<path>` so candidate code cannot modify the baseline test copy.
+// `git show <baseline_oid>:<path>` from `baseline_repo` and bind-mounts it
+// read-only over `/workspace/<path>` so candidate code cannot modify the
+// baseline test copy. `workspace_dir` is mounted at `/workspace` (isolated
+// snapshot or wrapped candidate workspace).
+std::vector<TestExecutionResult> execute_verification_plan(
+    const git::GitRepository& baseline_repo,
+    const std::string& workspace_dir,
+    const provenance::VerificationPlan& plan,
+    const ExecutionPolicy& policy,
+    ExecutionSummary& summary_out,
+    std::string& error);
+
+// Backward-compatible overload mounting `repo.root()` directly.
 std::vector<TestExecutionResult> execute_verification_plan(
     const git::GitRepository& repo,
     const provenance::VerificationPlan& plan,

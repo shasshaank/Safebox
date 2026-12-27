@@ -6,10 +6,15 @@
 #include "safebox/execution/test_runner.hpp"
 #include "safebox/git/change_set.hpp"
 #include "safebox/git/repository.hpp"
+#include "safebox/lifecycle/approval.hpp"
+#include "safebox/lifecycle/promoter.hpp"
+#include "safebox/lifecycle/state.hpp"
+#include "safebox/lifecycle/wrap.hpp"
 #include "safebox/provenance/test_provenance.hpp"
 #include "safebox/provenance/verification_plan.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -244,31 +249,86 @@ void print_usage(const char* prog) {
     std::cerr << "Usage:\n"
               << "  " << prog << " analyze --repo PATH [--base REF] [--format json|text] [--test-pattern GLOB]...\n"
               << "  " << prog << " verify --repo PATH [--base REF] --policy FILE --evidence-dir DIR [--signing-key PEM] [--test-pattern GLOB]...\n"
+              << "  " << prog << " wrap --repo PATH [--base REF] --policy FILE --evidence-dir DIR [--signing-key PEM] [--agent-timeout-ms MS] [--test-pattern GLOB]... -- CMD [ARGS...]\n"
+              << "  " << prog << " review DIR [--public-key PEM] [--format text|json]\n"
+              << "  " << prog << " approve DIR [--public-key PEM] [--require-signature] [--approver NAME] [--approval-file PATH] [--note TEXT]\n"
+              << "  " << prog << " promote DIR --repo PATH [--public-key PEM] [--require-signature] [--approval-file PATH]\n"
               << "  " << prog << " verify-evidence DIR [--public-key PEM]\n";
 }
 
+void print_wrap_result_json(const safebox::lifecycle::WrapResult& r,
+                            const std::string& evidence_dir,
+                            bool include_agent) {
+    std::cout << "{\n"
+              << "  \"ok\": " << (r.ok ? "true" : "false") << ",\n"
+              << "  \"run_id\": \"" << json_escape(r.run_id) << "\",\n"
+              << "  \"run_status\": \"" << json_escape(r.run_status) << "\",\n"
+              << "  \"workflow_mode\": \"" << (include_agent ? "wrap" : "snapshot") << "\",\n"
+              << "  \"lifecycle_state\": \"" << safebox::lifecycle::lifecycle_state_name(r.lifecycle_state) << "\",\n"
+              << "  \"failure_state\": \"" << safebox::lifecycle::failure_state_name(r.failure_state) << "\",\n"
+              << "  \"baseline_oid\": \"" << json_escape(r.baseline_oid) << "\",\n"
+              << "  \"candidate_id\": \"" << json_escape(r.candidate_id) << "\",\n"
+              << "  \"bundle_complete\": " << (r.bundle_complete ? "true" : "false") << ",\n"
+              << "  \"security_enforcement_complete\": " << (r.security_enforcement_complete ? "true" : "false") << ",\n"
+              << "  \"signed\": " << (r.signed_ok ? "true" : "false") << ",\n"
+              << "  \"evidence_dir\": \"" << json_escape(evidence_dir) << "\",\n"
+              << "  \"manifest_path\": \"" << json_escape(r.manifest_path) << "\",\n"
+              << "  \"signature_path\": \"" << json_escape(r.signature_path) << "\",\n"
+              << "  \"manifest_sha256\": \"" << json_escape(r.manifest_sha256) << "\",\n"
+              << "  \"changes_count\": " << r.changes_count << ",\n"
+              << "  \"note\": \"" << json_escape(r.network_note) << "\",\n"
+              << "  \"error\": \"" << json_escape(r.error_message) << "\",\n";
+    if (include_agent) {
+        std::cout << "  \"agent\": {\n"
+                  << "    \"executed\": " << (r.agent.executed ? "true" : "false") << ",\n"
+                  << "    \"exited\": " << (r.agent.exited ? "true" : "false") << ",\n"
+                  << "    \"exit_code\": " << r.agent.exit_code << ",\n"
+                  << "    \"signaled\": " << (r.agent.signaled ? "true" : "false") << ",\n"
+                  << "    \"term_signal\": " << r.agent.term_signal << ",\n"
+                  << "    \"timed_out\": " << (r.agent.timed_out ? "true" : "false") << ",\n"
+                  << "    \"duration_ms\": " << r.agent.duration_ms << ",\n"
+                  << "    \"security_enforcement_ok\": " << (r.agent.security_enforcement_ok ? "true" : "false") << ",\n"
+                  << "    \"stdout_artifact\": \"" << json_escape(r.agent.stdout_artifact) << "\",\n"
+                  << "    \"stderr_artifact\": \"" << json_escape(r.agent.stderr_artifact) << "\",\n"
+                  << "    \"failure_reason\": \"" << json_escape(r.agent.failure_reason) << "\"\n"
+                  << "  },\n";
+    }
+    std::cout << "  \"summary\": {\n"
+              << "    \"total_tests\": " << r.total_tests << ",\n"
+              << "    \"passed_tests\": " << r.passed_tests << ",\n"
+              << "    \"failed_tests\": " << r.failed_tests << ",\n"
+              << "    \"timed_out_tests\": " << r.timed_out_tests << ",\n"
+              << "    \"terminated_tests\": " << r.terminated_tests << ",\n"
+              << "    \"skipped_tests\": " << r.skipped_tests << ",\n"
+              << "    \"infrastructure_errors\": " << r.infrastructure_errors << ",\n"
+              << "    \"independent_baseline_passed\": " << r.independent_baseline_passed << ",\n"
+              << "    \"candidate_authored_passed\": " << r.candidate_authored_passed << ",\n"
+              << "    \"security_enforcement_failures\": " << r.security_enforcement_failures << "\n"
+              << "  }\n"
+              << "}\n";
+}
+
 int cmd_verify(int argc, char* argv[]) {
-    std::string repo_path = ".";
-    std::string base_ref = "HEAD";
-    std::string policy_path;
-    std::string evidence_dir;
-    std::string signing_key_path;
-    std::vector<std::string> test_patterns;
+    safebox::lifecycle::SnapshotVerifyConfig cfg;
+    cfg.repo_path = ".";
+    cfg.base_ref = "HEAD";
 
     for (int i = 2; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "--repo" && i + 1 < argc) {
-            repo_path = argv[++i];
+            cfg.repo_path = argv[++i];
         } else if (arg == "--base" && i + 1 < argc) {
-            base_ref = argv[++i];
+            cfg.base_ref = argv[++i];
         } else if (arg == "--policy" && i + 1 < argc) {
-            policy_path = argv[++i];
+            cfg.policy_path = argv[++i];
         } else if (arg == "--evidence-dir" && i + 1 < argc) {
-            evidence_dir = argv[++i];
+            cfg.evidence_dir = argv[++i];
         } else if (arg == "--signing-key" && i + 1 < argc) {
-            signing_key_path = argv[++i];
+            cfg.signing_key_path = argv[++i];
         } else if (arg == "--test-pattern" && i + 1 < argc) {
-            test_patterns.emplace_back(argv[++i]);
+            cfg.test_patterns.emplace_back(argv[++i]);
+        } else if (arg == "--snapshot-delay-ms" && i + 1 < argc) {
+            cfg.snapshot_delay_ms = static_cast<std::uint64_t>(std::strtoull(argv[++i], nullptr, 10));
         } else {
             std::cerr << "Unknown or incomplete option: " << arg << "\n";
             print_usage(argv[0]);
@@ -276,91 +336,212 @@ int cmd_verify(int argc, char* argv[]) {
         }
     }
 
-    if (policy_path.empty() || evidence_dir.empty()) {
+    if (cfg.policy_path.empty() || cfg.evidence_dir.empty()) {
         std::cerr << "Error: --policy and --evidence-dir are required\n";
         print_usage(argv[0]);
         return 2;
     }
 
-    std::string error;
-    safebox::execution::ExecutionPolicy policy;
-    if (!safebox::execution::load_execution_policy(policy_path, policy, error)) {
-        std::cerr << "Error loading policy: " << error << "\n";
+    const auto res = safebox::lifecycle::run_snapshot_verification(cfg);
+    print_wrap_result_json(res, cfg.evidence_dir, false);
+    return res.recommended_exit_code;
+}
+
+int cmd_wrap(int argc, char* argv[]) {
+    safebox::lifecycle::WrapConfig cfg;
+    cfg.repo_path = ".";
+    cfg.base_ref = "HEAD";
+
+    int i = 2;
+    for (; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--") {
+            ++i;
+            break;
+        } else if (arg == "--repo" && i + 1 < argc) {
+            cfg.repo_path = argv[++i];
+        } else if (arg == "--base" && i + 1 < argc) {
+            cfg.base_ref = argv[++i];
+        } else if (arg == "--policy" && i + 1 < argc) {
+            cfg.policy_path = argv[++i];
+        } else if (arg == "--evidence-dir" && i + 1 < argc) {
+            cfg.evidence_dir = argv[++i];
+        } else if (arg == "--signing-key" && i + 1 < argc) {
+            cfg.signing_key_path = argv[++i];
+        } else if (arg == "--agent-timeout-ms" && i + 1 < argc) {
+            cfg.agent_timeout_ms = static_cast<std::uint64_t>(std::strtoull(argv[++i], nullptr, 10));
+        } else if (arg == "--test-pattern" && i + 1 < argc) {
+            cfg.test_patterns.emplace_back(argv[++i]);
+        } else {
+            std::cerr << "Unknown or incomplete option: " << arg << "\n";
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+    for (; i < argc; ++i) {
+        cfg.agent_command.emplace_back(argv[i]);
+    }
+    if (cfg.policy_path.empty() || cfg.evidence_dir.empty() || cfg.agent_command.empty()) {
+        std::cerr << "Error: --policy, --evidence-dir, and '-- <agent-cmd>...' are required\n";
+        print_usage(argv[0]);
         return 2;
     }
 
-    safebox::git::GitRepository repo;
-    if (!safebox::git::GitRepository::open(repo_path, repo, error)) {
-        std::cerr << "Error: " << error << "\n";
+    const auto res = safebox::lifecycle::run_wrapped_agent(cfg);
+    print_wrap_result_json(res, cfg.evidence_dir, true);
+    return res.recommended_exit_code;
+}
+
+int cmd_review(int argc, char* argv[]) {
+    if (argc < 3) {
+        print_usage(argv[0]);
         return 2;
     }
-
-    safebox::git::ChangeSet cs;
-    if (!safebox::git::detect_change_set(repo, base_ref, cs, error)) {
-        std::cerr << "Error: " << error << "\n";
-        return 2;
+    std::string evidence_dir = argv[2];
+    std::string public_key_path;
+    std::string format = "text";
+    for (int i = 3; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--public-key" && i + 1 < argc) {
+            public_key_path = argv[++i];
+        } else if (arg == "--format" && i + 1 < argc) {
+            format = argv[++i];
+        } else {
+            std::cerr << "Unknown or incomplete option: " << arg << "\n";
+            print_usage(argv[0]);
+            return 2;
+        }
     }
-
-    const auto graph = safebox::analysis::build_dependency_graph(
-        cs.repo_root, cs.working_files, test_patterns);
-    const auto impact = safebox::analysis::analyze_impact(cs, graph);
-
-    safebox::provenance::ProvenanceConfig pcfg;
-    pcfg.test_patterns = test_patterns;
-    const auto prov = safebox::provenance::classify_test_provenance(cs, pcfg);
-    const auto plan = safebox::provenance::build_verification_plan(cs, impact, prov);
-
-    safebox::execution::ExecutionSummary summary;
-    const auto results = safebox::execution::execute_verification_plan(
-        repo, plan, policy, summary, error);
-
-    const std::string run_id = safebox::evidence::generate_run_id();
-    const auto bundle = safebox::evidence::build_evidence_bundle(
-        run_id, policy.policy_id, cs, impact, prov, plan, results, summary, /*complete=*/true);
-
-    const auto write_res = safebox::evidence::write_evidence_bundle(
-        bundle, evidence_dir, signing_key_path);
-
-    std::cout << "{\n"
-              << "  \"ok\": " << (write_res.ok ? "true" : "false") << ",\n"
-              << "  \"run_id\": \"" << json_escape(run_id) << "\",\n"
-              << "  \"run_status\": \"" << json_escape(bundle.run_status) << "\",\n"
-              << "  \"bundle_complete\": " << (write_res.complete ? "true" : "false") << ",\n"
-              << "  \"security_enforcement_complete\": " << (bundle.security_enforcement_complete ? "true" : "false") << ",\n"
-              << "  \"signed\": " << (write_res.signed_ok ? "true" : "false") << ",\n"
-              << "  \"evidence_dir\": \"" << json_escape(evidence_dir) << "\",\n"
-              << "  \"manifest_path\": \"" << json_escape(write_res.manifest_path) << "\",\n"
-              << "  \"signature_path\": \"" << json_escape(write_res.signature_path) << "\",\n"
-              << "  \"manifest_sha256\": \"" << json_escape(write_res.manifest_sha256) << "\",\n"
-              << "  \"error\": \"" << json_escape(write_res.error_message) << "\",\n"
-              << "  \"summary\": {\n"
-              << "    \"total_tests\": " << summary.total << ",\n"
-              << "    \"passed_tests\": " << summary.passed << ",\n"
-              << "    \"failed_tests\": " << summary.failed << ",\n"
-              << "    \"timed_out_tests\": " << summary.timed_out << ",\n"
-              << "    \"terminated_tests\": " << summary.terminated << ",\n"
-              << "    \"skipped_tests\": " << summary.skipped << ",\n"
-              << "    \"infrastructure_errors\": " << summary.infrastructure_errors << ",\n"
-              << "    \"independent_baseline_passed\": " << summary.independent_baseline_passed << ",\n"
-              << "    \"candidate_authored_passed\": " << summary.candidate_authored_passed << ",\n"
-              << "    \"security_enforcement_failures\": " << summary.security_enforcement_failures << "\n"
-              << "  }\n"
-              << "}\n";
-
-    if (!write_res.ok) {
-        return 2;
-    }
-    if (!signing_key_path.empty() && !write_res.signed_ok) {
-        return 2;
-    }
-    if (summary.infrastructure_errors > 0) {
-        return 2;
-    }
-    if (summary.failed > 0 || summary.timed_out > 0 || summary.terminated > 0 ||
-        summary.security_enforcement_failures > 0) {
+    safebox::lifecycle::ReviewSummary summary;
+    std::string err;
+    if (!safebox::lifecycle::review_evidence(evidence_dir, public_key_path, summary, err)) {
+        std::cerr << "Error: " << err << "\n";
         return 1;
     }
-    return 0;
+    if (format == "json") {
+        std::cout << "{\n"
+                  << "  \"evidence_valid\": " << (summary.evidence_valid ? "true" : "false") << ",\n"
+                  << "  \"run_id\": \"" << json_escape(summary.run_id) << "\",\n"
+                  << "  \"workflow_mode\": \"" << json_escape(summary.workflow_mode) << "\",\n"
+                  << "  \"lifecycle_state\": \"" << json_escape(summary.lifecycle_state) << "\",\n"
+                  << "  \"failure_state\": \"" << json_escape(summary.failure_state) << "\",\n"
+                  << "  \"baseline_oid\": \"" << json_escape(summary.baseline_oid) << "\",\n"
+                  << "  \"candidate_id\": \"" << json_escape(summary.candidate_id) << "\",\n"
+                  << "  \"policy_id\": \"" << json_escape(summary.policy_id) << "\",\n"
+                  << "  \"manifest_sha256\": \"" << json_escape(summary.manifest_sha256) << "\",\n"
+                  << "  \"changes_count\": " << summary.changes_count << ",\n"
+                  << "  \"affected_components\": " << summary.direct_impact_count << ",\n"
+                  << "  \"analysis_complete\": " << (summary.analysis_complete ? "true" : "false") << ",\n"
+                  << "  \"uncertainty_warnings_count\": " << summary.uncertainty_warnings_count << ",\n"
+                  << "  \"total_tests\": " << summary.total_tests << ",\n"
+                  << "  \"independent_baseline_passed\": " << summary.independent_baseline_passed << ",\n"
+                  << "  \"candidate_authored_passed\": " << summary.candidate_authored_passed << ",\n"
+                  << "  \"failed_tests\": " << summary.failed_tests << ",\n"
+                  << "  \"skipped_tests\": " << summary.skipped_tests << ",\n"
+                  << "  \"timed_out_tests\": " << summary.timed_out_tests << ",\n"
+                  << "  \"terminated_tests\": " << summary.terminated_tests << ",\n"
+                  << "  \"infrastructure_errors\": " << summary.infrastructure_errors << ",\n"
+                  << "  \"security_enforcement_complete\": " << (summary.security_enforcement_complete ? "true" : "false") << ",\n"
+                  << "  \"security_enforcement_failures\": " << summary.security_enforcement_failures << ",\n"
+                  << "  \"signature_status\": \"" << json_escape(summary.signature_status) << "\",\n"
+                  << "  \"run_status\": \"" << json_escape(summary.run_status) << "\",\n"
+                  << "  \"approved\": " << (summary.approved ? "true" : "false") << ",\n"
+                  << "  \"approver\": \"" << json_escape(summary.approver) << "\",\n"
+                  << "  \"approved_at\": \"" << json_escape(summary.approved_at) << "\",\n"
+                  << "  \"warnings\": ";
+        write_str_array(std::cout, summary.warnings);
+        std::cout << ",\n  \"errors\": ";
+        write_str_array(std::cout, summary.errors);
+        std::cout << "\n}\n";
+    } else {
+        std::cout << safebox::lifecycle::format_review_text(summary);
+    }
+    return summary.evidence_valid ? 0 : 1;
+}
+
+int cmd_approve(int argc, char* argv[]) {
+    if (argc < 3) {
+        print_usage(argv[0]);
+        return 2;
+    }
+    safebox::lifecycle::ApproveOptions opts;
+    opts.evidence_dir = argv[2];
+    for (int i = 3; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--public-key" && i + 1 < argc) {
+            opts.public_key_path = argv[++i];
+        } else if (arg == "--require-signature") {
+            opts.require_signature = true;
+        } else if (arg == "--approver" && i + 1 < argc) {
+            opts.approver = argv[++i];
+        } else if (arg == "--approval-file" && i + 1 < argc) {
+            opts.approval_file = argv[++i];
+        } else if (arg == "--note" && i + 1 < argc) {
+            opts.note = argv[++i];
+        } else {
+            std::cerr << "Unknown or incomplete option: " << arg << "\n";
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+    safebox::lifecycle::ApproveResult res;
+    const bool ok = safebox::lifecycle::approve_evidence(opts, res);
+    std::cout << "{\n"
+              << "  \"ok\": " << (ok ? "true" : "false") << ",\n"
+              << "  \"approval_path\": \"" << json_escape(res.approval_path) << "\",\n"
+              << "  \"run_id\": \"" << json_escape(res.record.run_id) << "\",\n"
+              << "  \"baseline_oid\": \"" << json_escape(res.record.baseline_oid) << "\",\n"
+              << "  \"candidate_id\": \"" << json_escape(res.record.candidate_id) << "\",\n"
+              << "  \"manifest_sha256\": \"" << json_escape(res.record.manifest_sha256) << "\",\n"
+              << "  \"signature_verified\": " << (res.record.signature_verified ? "true" : "false") << ",\n"
+              << "  \"signature_status\": \"" << json_escape(res.record.signature_status) << "\",\n"
+              << "  \"error\": \"" << json_escape(res.error_message) << "\"\n"
+              << "}\n";
+    return ok ? 0 : 1;
+}
+
+int cmd_promote(int argc, char* argv[]) {
+    if (argc < 3) {
+        print_usage(argv[0]);
+        return 2;
+    }
+    safebox::lifecycle::PromoteOptions opts;
+    opts.evidence_dir = argv[2];
+    for (int i = 3; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--repo" && i + 1 < argc) {
+            opts.repo_path = argv[++i];
+        } else if (arg == "--public-key" && i + 1 < argc) {
+            opts.public_key_path = argv[++i];
+        } else if (arg == "--require-signature") {
+            opts.require_signature = true;
+        } else if (arg == "--approval-file" && i + 1 < argc) {
+            opts.approval_file = argv[++i];
+        } else {
+            std::cerr << "Unknown or incomplete option: " << arg << "\n";
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+    if (opts.repo_path.empty()) {
+        std::cerr << "Error: --repo is required for promote\n";
+        print_usage(argv[0]);
+        return 2;
+    }
+    const auto res = safebox::lifecycle::promote_candidate(opts);
+    std::cout << "{\n"
+              << "  \"ok\": " << (res.ok ? "true" : "false") << ",\n"
+              << "  \"failure_state\": \"" << safebox::lifecycle::failure_state_name(res.failure_state) << "\",\n"
+              << "  \"run_id\": \"" << json_escape(res.run_id) << "\",\n"
+              << "  \"baseline_oid\": \"" << json_escape(res.baseline_oid) << "\",\n"
+              << "  \"candidate_id\": \"" << json_escape(res.candidate_id) << "\",\n"
+              << "  \"applied_changes\": " << res.applied_changes << ",\n"
+              << "  \"applied_paths\": ";
+    write_str_array(std::cout, res.applied_paths);
+    std::cout << ",\n  \"rolled_back\": " << (res.rolled_back ? "true" : "false") << ",\n"
+              << "  \"error\": \"" << json_escape(res.error_message) << "\"\n"
+              << "}\n";
+    return res.ok ? 0 : 1;
 }
 
 int cmd_verify_evidence(int argc, char* argv[]) {
@@ -409,6 +590,18 @@ int main(int argc, char* argv[]) {
     const std::string_view cmd = argv[1];
     if (cmd == "verify") {
         return cmd_verify(argc, argv);
+    }
+    if (cmd == "wrap") {
+        return cmd_wrap(argc, argv);
+    }
+    if (cmd == "review") {
+        return cmd_review(argc, argv);
+    }
+    if (cmd == "approve") {
+        return cmd_approve(argc, argv);
+    }
+    if (cmd == "promote") {
+        return cmd_promote(argc, argv);
     }
     if (cmd == "verify-evidence") {
         return cmd_verify_evidence(argc, argv);

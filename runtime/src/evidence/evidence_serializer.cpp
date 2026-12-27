@@ -306,13 +306,25 @@ EvidenceWriteResult write_evidence_bundle(const EvidenceBundle& bundle,
         return out;
     }
 
+    // 2b. Optional promotable candidate payload and extra artifacts (e.g. agent logs).
+    if (!bundle.candidate_changes_json.empty()) {
+        if (!save_artifact("candidate_changes.json", bundle.candidate_changes_json)) {
+            return out;
+        }
+    }
+    for (const auto& [rel_path, content] : bundle.extra_artifacts) {
+        if (!save_artifact(rel_path, content)) {
+            return out;
+        }
+    }
+
     // 3. Finalize canonical manifest.json.
     std::map<std::string, json::Value> art_obj;
     for (const auto& [k, h] : artifacts) {
         art_obj[k] = json::Value::make_string(h);
     }
 
-    auto manifest = json::Value::make_object({
+    std::map<std::string, json::Value> manifest_fields{
         {"schema_version", json::Value::make_string(bundle.schema_version)},
         {"safebox_version", json::Value::make_string(bundle.safebox_version)},
         {"run_id", json::Value::make_string(bundle.run_id)},
@@ -326,7 +338,14 @@ EvidenceWriteResult write_evidence_bundle(const EvidenceBundle& bundle,
         {"artifacts", json::Value::make_object(std::move(art_obj))},
         {"summary", build_summary_json(bundle)},
         {"warnings", str_vec_to_json(bundle.analysis_warnings)},
-    });
+    };
+    if (!bundle.workflow_mode.empty()) {
+        manifest_fields["workflow_mode"] = json::Value::make_string(bundle.workflow_mode);
+    }
+    if (!bundle.candidate_id.empty()) {
+        manifest_fields["candidate_id"] = json::Value::make_string(bundle.candidate_id);
+    }
+    auto manifest = json::Value::make_object(std::move(manifest_fields));
 
     const std::string manifest_bytes = json::serialize(manifest, true);
     if (!write_file_atomic(manifest_path, manifest_bytes, 0400, out.error_message)) {

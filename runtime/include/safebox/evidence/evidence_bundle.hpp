@@ -22,6 +22,8 @@ struct EvidenceBundle {
     std::string schema_version{kEvidenceSchemaVersion};
     std::string timestamp;
     std::string policy_id;
+    std::string workflow_mode;  // "" | "wrap" | "snapshot"
+    std::string candidate_id;   // Deterministic SHA-256 candidate identity
     std::string run_status;  // verified | partially_verified | failed | incomplete_security | infrastructure_error
     bool bundle_complete{false};
     bool security_enforcement_complete{false};
@@ -32,6 +34,11 @@ struct EvidenceBundle {
     provenance::VerificationPlan plan;
     std::vector<execution::TestExecutionResult> test_results;
     execution::ExecutionSummary summary;
+
+    // Optional promotable candidate payload (hashed as candidate_changes.json).
+    std::string candidate_changes_json;
+    // Optional extra artifacts (e.g., logs/agent.stdout, logs/agent.stderr).
+    std::map<std::string, std::string> extra_artifacts;
 
     std::vector<std::string> analysis_warnings;
 };

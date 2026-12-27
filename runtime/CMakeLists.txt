@@ -80,10 +80,29 @@ target_compile_options(safebox_evidence PRIVATE
     -Wshadow
 )
 
+add_library(safebox_lifecycle STATIC
+    src/lifecycle/state.cpp
+    src/lifecycle/snapshot.cpp
+    src/lifecycle/wrap.cpp
+    src/lifecycle/approval.cpp
+    src/lifecycle/promoter.cpp
+)
+target_include_directories(safebox_lifecycle PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(safebox_lifecycle PUBLIC safebox_evidence)
+target_compile_options(safebox_lifecycle PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Wconversion
+    -Wshadow
+)
+
 add_executable(safebox
     src/safebox_cli.cpp
 )
-target_link_libraries(safebox PRIVATE safebox_evidence)
+target_link_libraries(safebox PRIVATE safebox_lifecycle)
 target_compile_options(safebox PRIVATE
     -Wall
     -Wextra
