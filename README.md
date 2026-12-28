@@ -57,10 +57,9 @@ Binary discovery order (never downloads anything automatically):
 
 ## Python SDK End-to-End Example
 
-```python
-import sys
-sys.path.insert(0, "python")
+After installing `safebox-sdk` (e.g. `pip install -e ".[dev]"`):
 
+```python
 from safebox import SafeBox
 
 sb = SafeBox(binary="./build/safebox")
@@ -86,9 +85,11 @@ if approval.ok:
     print(promoted.ok, promoted.applied_paths)
 ```
 
+For quick use directly from a source checkout without installing the package, run with `PYTHONPATH=python python3 ...`.
+
 ## Fuzzing & Sanitizers
 
-- **GCC ASan + UBSan build** (verified on RHEL 9 with GCC 11.5):
+- **GCC ASan + UBSan build** (compiles cleanly on RHEL 9 with GCC 11.5; linking and running require the `libasan` and `libubsan` runtime packages, which are not installed on the default test host — executed in CI via `.github/workflows/sanitizers.yml`):
 
 ```bash
 cmake -S runtime -B build-asan \
@@ -124,3 +125,9 @@ Run on the actual RHEL 9 host (outer restricted shells may return `ENOSYS` on `c
 ```bash
 .venv/bin/pytest -v tests/integration/
 ```
+
+## License
+
+SafeBox is licensed under the [Apache License, Version 2.0](LICENSE).
+See [NOTICE](NOTICE) for copyright information and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+for external system and development dependency licenses.

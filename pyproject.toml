@@ -1,12 +1,17 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+# setuptools>=77.0 is required for PEP 639 SPDX `license` and `license-files`.
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "safebox-sdk"
-version = "0.1.0"
-description = "Python orchestration SDK and egress proxy bridge for the SafeBox Linux sandbox runtime."
+# PEP 440 RC version matching release candidate 0.1.0-rc1.
+# Native C++ binary reports core version `kSafeboxVersion = "0.1.0"` in evidence manifests.
+version = "0.1.0rc1"
+description = "A rootless Linux sandbox and evidence-based verification layer for AI-generated code changes."
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.10"
 # Zero mandatory runtime dependencies; the native C++20 `safebox` binary is authoritative.
 dependencies = []

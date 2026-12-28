@@ -18,7 +18,9 @@ from safebox.cli import main as py_cli_main  # noqa: E402
 def test_pyproject_metadata_and_cli_binary_resolution(tmp_path: Path, monkeypatch, capsys):
     meta = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
     assert meta["project"]["name"] == "safebox-sdk"
-    assert meta["project"]["version"] == "0.1.0"
+    assert meta["project"]["version"] == "0.1.0rc1"
+    assert meta["project"]["license"] == "Apache-2.0"
+    assert "LICENSE" in meta["project"]["license-files"]
     assert meta["project"]["dependencies"] == []
     assert meta["project"]["scripts"]["safebox-py"] == "safebox.cli:main"
 
@@ -36,7 +38,7 @@ def test_pyproject_metadata_and_cli_binary_resolution(tmp_path: Path, monkeypatc
         pass
 
     assert py_cli_main(["version"]) == 0
-    assert "0.1.0" in capsys.readouterr().out
+    assert "0.1.0rc1" in capsys.readouterr().out
 
 
 def test_nodejs_project_executes_and_passes_inside_full_sandbox(tmp_path: Path):

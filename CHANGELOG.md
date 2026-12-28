@@ -13,7 +13,8 @@ All notable changes to SafeBox are documented in this file.
 - Controlled host-side `AF_UNIX` HTTP/HTTPS-`CONNECT` egress proxy (`safebox::net::EgressProxy`) with allowlists, DNS/anti-rebinding checks, prohibited-IP filtering, byte/connection limits, timeouts, and hashed JSONL audit logs.
 - Versioned policy validation (`schema_version = "1.0"`), canonical `policy_sha256` binding, CLI (`safebox policy validate|show|id|defaults|template`), and 4 templates in `examples/policies/`.
 - Fuzz targets (`safebox_fuzz`, `safebox_fuzz_parser`, `safebox_fuzz_paths`, `safebox_fuzz_evidence`), CMake ASan/UBSan & libFuzzer options, and seeded corpus in `tests/fuzz/corpus/`.
-- Installable Python SDK (`safebox-sdk`, `pyproject.toml`, `safebox-py` CLI, `py.typed`, `LocalEgressBridge`).
+- Installable Python SDK (`safebox-sdk 0.1.0rc1`, `pyproject.toml`, `safebox-py` CLI, `py.typed`, `LocalEgressBridge`). Native C++ evidence manifests report core version `kSafeboxVersion = "0.1.0"`.
+- Apache License 2.0 (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`).
 - GitHub Actions CI & sanitizer workflows, benchmark suite (`benchmarks/run_benchmarks.py`), and documentation.
 
 ### Fixed

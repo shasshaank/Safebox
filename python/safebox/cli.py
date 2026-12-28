@@ -24,7 +24,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     cmd = args[0]
     if cmd == "version":
-        sys.stdout.write("safebox-sdk 0.1.0\n")
+        sys.stdout.write("safebox-sdk 0.1.0rc1\n")
         return 0
     try:
         sb = SafeBox()
